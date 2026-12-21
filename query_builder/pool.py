@@ -348,6 +348,7 @@ class ConnectionPoolManager:
         self._pools: dict[str, ConnectionPool] = {}
         self._metadata: dict[str, dict[str, Any]] = {}
         self._executions: dict[str, CancellationToken] = {}
+        self._execution_owners: dict[str, str | None] = {}
         self._lock = threading.Lock()
 
     def register_pool(
@@ -419,20 +420,38 @@ class ConnectionPoolManager:
             pools_to_close = list(self._pools.values())
             self._pools.clear()
             self._metadata.clear()
+            self._executions.clear()
+            self._execution_owners.clear()
         for pool in pools_to_close:
             pool.close_all()
 
     # Query Execution & Cancellation Management
     def create_execution(
-        self, execution_id: str | None = None
+        self,
+        execution_id: str | None = None,
+        *,
+        tenant_id: str | None = None,
+        reject_active: bool = False,
     ) -> tuple[str, CancellationToken]:
         """Creates and tracks a CancellationToken for a query execution."""
+        from query_builder.security import SecurityError
+
         eid = execution_id or str(uuid.uuid4())
+        norm_tenant = str(tenant_id) if tenant_id is not None else None
         with self._lock:
             if eid in self._executions:
-                return eid, self._executions[eid]
+                existing_owner = self._execution_owners.get(eid)
+                if norm_tenant is not None and existing_owner != norm_tenant:
+                    raise SecurityError(
+                        f"Execution ID '{eid}' belongs to another tenant."
+                    )
+                existing_token = self._executions[eid]
+                if reject_active and not existing_token.is_cancelled:
+                    raise SecurityError(f"Execution ID '{eid}' is already active.")
+                return eid, existing_token
             token = CancellationToken()
             self._executions[eid] = token
+            self._execution_owners[eid] = norm_tenant
             return eid, token
 
     def get_execution(self, execution_id: str) -> CancellationToken | None:
@@ -440,10 +459,16 @@ class ConnectionPoolManager:
         with self._lock:
             return self._executions.get(execution_id)
 
-    def cancel_execution(self, execution_id: str) -> bool:
-        """Cancels an active execution. Returns True if found, False otherwise."""
+    def cancel_execution(
+        self, execution_id: str, *, tenant_id: str | None = None
+    ) -> bool:
+        """Cancels an active execution. Returns True if found and authorized, False otherwise."""
+        norm_tenant = str(tenant_id) if tenant_id is not None else None
         with self._lock:
             token = self._executions.get(execution_id)
+            if token is not None and norm_tenant is not None:
+                if self._execution_owners.get(execution_id) != norm_tenant:
+                    return False
         if token is not None:
             token.cancel()
             return True
@@ -453,6 +478,7 @@ class ConnectionPoolManager:
         """Unregisters an execution token upon completion."""
         with self._lock:
             self._executions.pop(execution_id, None)
+            self._execution_owners.pop(execution_id, None)
 
     # Health Check & Connectivity Test
     def test_connection(
@@ -558,29 +584,53 @@ class ConnectionPoolManager:
                 or "sqlite"
             )
 
+            from query_builder.ast_validator import validate_sql_ast
+            from query_builder.config import get_security_config
+            from query_builder.connectors.base import (
+                BaseConnector,
+                _is_mutating_sql,
+                enforce_spec_security_limits,
+                finalize_rows_with_security,
+            )
+            from query_builder.security import SecurityError
+
+            sec = get_security_config()
+
             if isinstance(sql_or_spec, dict):
                 from query_builder.compiler import QueryCompiler
 
-                compiler = QueryCompiler(spec=sql_or_spec, dialect=effective_dialect)
+                spec_copy = dict(sql_or_spec)
+                enforce_spec_security_limits(spec_copy, sec, default_limit_cap=50)
+                compiler = QueryCompiler(spec=spec_copy, dialect=effective_dialect)
                 sql, compiled_params, _, _ = compiler.compile()
                 active_params = compiled_params
             else:
                 sql = str(sql_or_spec)
                 active_params = list(params or [])
-                from query_builder.ast_validator import validate_sql_ast
-                from query_builder.security import SecurityError
 
-                val_res = validate_sql_ast(sql)
-                if not val_res.get("valid") or not val_res.get("is_read_only"):
-                    violations = val_res.get(
-                        "violations", ["Query failed AST safety validation."]
-                    )
-                    raise SecurityError(f"Security violation: {'; '.join(violations)}")
+            val_res = validate_sql_ast(sql, dialect=effective_dialect)
+            if not val_res.get("valid") or not val_res.get("is_read_only"):
+                violations = val_res.get(
+                    "violations", ["Query failed AST safety validation."]
+                )
+                raise SecurityError(f"Security violation: {'; '.join(violations)}")
+
+            if sec.execution.enforce_read_only_session and _is_mutating_sql(sql):
+                raise SecurityError(
+                    f"Read-only session violation: mutating statement detected in '{sql[:60]}'."
+                )
+
+            effective_timeout_ms = (
+                timeout_ms
+                if timeout_ms is not None
+                else sec.execution.statement_timeout_ms
+            )
 
             token.throw_if_cancelled()
 
             # Execution pathway 1: via named ConnectionPool
             if connection_id and self.has_pool(connection_id):
+                timeout_timer: threading.Timer | None = None
                 with self.connection(connection_id) as conn:
                     # Register cancellation hooks
                     if hasattr(conn, "interrupt"):
@@ -588,9 +638,41 @@ class ConnectionPoolManager:
                     elif hasattr(conn, "cancel"):
                         token.register_callback(conn.cancel)
 
+                    if (
+                        effective_timeout_ms is not None
+                        and int(effective_timeout_ms) > 0
+                    ):
+                        timeout_timer = threading.Timer(
+                            float(effective_timeout_ms) / 1000.0, token.cancel
+                        )
+                        timeout_timer.daemon = True
+                        timeout_timer.start()
+
                     token.throw_if_cancelled()
                     cur = conn.cursor()
                     try:
+                        if (
+                            effective_timeout_ms is not None
+                            and int(effective_timeout_ms) > 0
+                        ):
+                            from query_builder.connectors.registry import (
+                                ConnectorRegistry,
+                            )
+
+                            conn_cls = ConnectorRegistry._registry.get(
+                                effective_dialect
+                            )
+                            if (
+                                conn_cls is not None
+                                and issubclass(conn_cls, BaseConnector)
+                                and conn_cls.apply_statement_timeout
+                                is not BaseConnector.apply_statement_timeout
+                            ):
+                                conn_cls.__new__(conn_cls).apply_statement_timeout(
+                                    cur,
+                                    int(effective_timeout_ms),
+                                )
+
                         if active_params:
                             cur.execute(sql, active_params)
                         else:
@@ -602,25 +684,41 @@ class ConnectionPoolManager:
                         raw_rows = cur.fetchall()
                         token.throw_if_cancelled()
                     finally:
+                        if timeout_timer is not None:
+                            timeout_timer.cancel()
                         cur.close()
 
                     dict_rows = [
                         dict(zip(col_names, row, strict=False)) for row in raw_rows
                     ]
+                    roles_val = (
+                        config.get("roles") if isinstance(config, dict) else None
+                    )
+                    dict_rows, truncated = finalize_rows_with_security(
+                        dict_rows, sec, roles=roles_val
+                    )
+                    effective_limit = (
+                        min(int(limit), sec.execution.max_rows_limit)
+                        if limit is not None
+                        else len(dict_rows)
+                    )
                     latency_ms = (time.perf_counter() - start_time) * 1000.0
 
-                    return {
+                    out: dict[str, Any] = {
                         "execution_id": eid,
                         "sql": sql,
                         "params": active_params,
                         "columns": col_names,
                         "rows": dict_rows,
                         "count": len(dict_rows),
-                        "limit": limit or len(dict_rows),
+                        "limit": effective_limit,
                         "offset": offset or 0,
                         "latency_ms": round(latency_ms, 2),
                         "dialect": effective_dialect,
                     }
+                    if truncated:
+                        out["truncated"] = True
+                    return out
 
             # Execution pathway 2: via ConnectorRegistry
             from query_builder.connectors.registry import ConnectorRegistry

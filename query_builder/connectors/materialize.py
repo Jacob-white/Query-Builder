@@ -7,6 +7,7 @@ dual sync and async execution protocols, and materialized view schema introspect
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -69,8 +70,13 @@ class MaterializeConnector(PostgresConnector):
         try:
             self._connection = driver.connect(**self.config)
             if self.cluster:
+                cluster_name = str(self.cluster)
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$-]*", cluster_name):
+                    raise ValueError(
+                        f"Invalid Materialize cluster identifier: {self.cluster!r}"
+                    )
                 with self.get_cursor() as cur:
-                    cur.execute(f"SET cluster = {self.cluster};")
+                    cur.execute(f"SET cluster = {cluster_name};")
             return self._connection
         except Exception as exc:
             raise ConnectionFailedError(

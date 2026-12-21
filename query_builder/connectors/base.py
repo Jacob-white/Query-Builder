@@ -16,7 +16,7 @@ import re
 import time
 import types
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any, NoReturn, Self, cast
 
 from query_builder.ast_validator import validate_sql_ast
@@ -120,6 +120,113 @@ def _compat_class(vendor: type[BaseException]) -> type[QueryExecutionError]:
     )
 
 
+def enforce_spec_security_limits(
+    spec_dict: dict[str, Any],
+    sec: SecurityConfig,
+    *,
+    default_limit_cap: int | None = None,
+) -> int:
+    """Enforces AST complexity, cartesian-product, join-depth, and max-row limits on ``spec_dict``."""
+    complexity = calculate_ast_complexity(spec_dict)
+    if (
+        sec.execution.max_complexity_score > 0
+        and complexity > sec.execution.max_complexity_score
+    ):
+        raise SecurityError(
+            f"AST complexity score ({complexity}) exceeds maximum allowed limit ({sec.execution.max_complexity_score})."
+        )
+    if sec.execution.prevent_cartesian_products:
+        check_cartesian_products(spec_dict)
+    joins = spec_dict.get("joins", [])
+    if sec.execution.max_join_depth > 0 and len(joins) > sec.execution.max_join_depth:
+        raise SecurityError(
+            f"Query join depth ({len(joins)}) exceeds maximum allowed limit ({sec.execution.max_join_depth})."
+        )
+    spec_limit = spec_dict.get("limit")
+    if spec_limit is None:
+        if default_limit_cap is not None:
+            spec_dict["limit"] = min(default_limit_cap, sec.execution.max_rows_limit)
+        else:
+            spec_dict["limit"] = sec.execution.max_rows_limit
+    elif int(spec_limit) > sec.execution.max_rows_limit:
+        spec_dict["limit"] = sec.execution.max_rows_limit
+    return complexity
+
+
+@functools.lru_cache(maxsize=64)
+def _compile_sensitive_patterns(
+    patterns: tuple[str, ...],
+) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(p) for p in patterns)
+
+
+def finalize_rows_with_security(
+    dict_rows: list[dict[str, Any]],
+    sec: SecurityConfig,
+    roles: Sequence[Any] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Clamps result rows to ``max_rows_limit`` and applies sensitive-column masking for non-admins."""
+    truncated = False
+    if len(dict_rows) > sec.execution.max_rows_limit:
+        dict_rows = dict_rows[: sec.execution.max_rows_limit]
+        truncated = True
+
+    if sec.privacy.sensitive_column_patterns and dict_rows:
+        is_admin = bool(roles and any(str(r).lower() == "admin" for r in roles))
+        if not is_admin:
+            compiled_pats = _compile_sensitive_patterns(
+                tuple(sec.privacy.sensitive_column_patterns)
+            )
+            strat = sec.privacy.masking_strategy
+            col_cache: dict[Any, bool] = {}
+
+            def _is_sensitive_col(col_k: Any) -> bool:
+                hit = col_cache.get(col_k)
+                if hit is None:
+                    col_str = str(col_k)
+                    hit = any(p.search(col_str) for p in compiled_pats)
+                    col_cache[col_k] = hit
+                return hit
+
+            first_row = dict_rows[0]
+            if isinstance(first_row, dict):
+                sens_cols = [col_k for col_k in first_row if _is_sensitive_col(col_k)]
+                first_keys = first_row.keys()
+            else:
+                sens_cols = []
+                first_keys = None
+
+            masked_rows: list[Any] = []
+            for row in dict_rows:
+                if isinstance(row, dict):
+                    if first_keys is not None and row.keys() == first_keys:
+                        if not sens_cols:
+                            masked_rows.append(row)
+                            continue
+                        row_copy = dict(row)
+                        for col_k in sens_cols:
+                            row_copy[col_k] = apply_column_masking(
+                                row_copy[col_k], strategy=strat
+                            )
+                        masked_rows.append(row_copy)
+                    else:
+                        row_sens = [col_k for col_k in row if _is_sensitive_col(col_k)]
+                        if not row_sens:
+                            masked_rows.append(row)
+                            continue
+                        row_copy = dict(row)
+                        for col_k in row_sens:
+                            row_copy[col_k] = apply_column_masking(
+                                row_copy[col_k], strategy=strat
+                            )
+                        masked_rows.append(row_copy)
+                else:
+                    masked_rows.append(row)
+            dict_rows = masked_rows
+
+    return dict_rows, truncated
+
+
 def raise_mapped(exc: Exception) -> NoReturn:
     """Re-raise ``exc`` unchanged if it is ours, else as a chained ``QueryExecutionError``."""
     mapped = as_connector_error(exc)
@@ -211,10 +318,7 @@ class BaseConnector(ABC):
                     try:
                         return orig_raw(self, *args, **kw)
                     except Exception as exc:
-                        mapped = as_connector_error(exc)
-                        if mapped is exc:
-                            raise
-                        raise mapped from exc
+                        self._raise_raw_error(exc)
 
                 mapped_execute_raw._error_mapped = True  # type: ignore[attr-defined]
                 cls.execute_raw = mapped_execute_raw  # type: ignore[method-assign]
@@ -519,6 +623,28 @@ class BaseConnector(ABC):
             "latency_ms": round(latency_ms, 2),
         }
 
+    def _raise_raw_error(self, exc: Exception) -> NoReturn:
+        """Scrubs credentials before mapping a raw-execution failure to ConnectorError."""
+        scrubbed = self._scrub_exception(exc)
+        raise_mapped(scrubbed)
+
+    def _connection_cache_fingerprint(self) -> str:
+        """Non-secret SHA256 fingerprint distinguishing distinct connector targets."""
+        import hashlib
+
+        cfg_items = sorted((str(k), repr(v)) for k, v in self.config.items())
+        raw_id = repr(
+            (
+                type(self).__name__,
+                self.dialect_name,
+                getattr(self, "database", None),
+                getattr(self, "host", None),
+                getattr(self, "port", None),
+                cfg_items,
+            )
+        )
+        return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()
+
     def execute_raw(
         self, sql: str, params: list[Any] | None = None
     ) -> tuple[list[str], list[dict[str, Any]], float]:
@@ -527,10 +653,9 @@ class BaseConnector(ABC):
             with self.get_cursor() as cur:
                 return execute_cursor_query(cur, sql, params)
         except Exception as exc:
-            mapped = as_connector_error(exc)
-            if mapped is exc:
-                raise
-            raise mapped from exc
+            self._raise_raw_error(exc)
+
+    execute_raw._error_mapped = True  # type: ignore[attr-defined]
 
     def _process_raw_query_sync(
         self,
@@ -785,14 +910,72 @@ class BaseConnector(ABC):
         params: list[Any] | None,
         use_cache: bool,
         tenant_id: Any,
+        *,
+        sec: SecurityConfig | None = None,
+        ctx: dict[str, Any] | None = None,
+        user_id: Any = None,
+        kwargs: dict[str, Any] | None = None,
     ) -> tuple[str | None, dict[str, Any] | None]:
         if not use_cache:
             return None, None
         from query_builder.cache import compute_cache_key, get_global_cache
 
+        kw = kwargs or {}
         target = spec if spec is not None else {"sql": sql, "params": params or []}
+        t_ctx = ctx.get("tenant_context") if isinstance(ctx, dict) else None
+        ctx_roles = getattr(t_ctx, "roles", None) or kw.get("roles") or []
+        eff_user = (
+            user_id
+            if user_id is not None
+            else (
+                getattr(t_ctx, "user_id", None)
+                if t_ctx is not None
+                else ctx.get("user_id")
+                if isinstance(ctx, dict)
+                else None
+            )
+        )
+        eff_tenant = kw.get(
+            "tenant_id", getattr(t_ctx, "tenant_id", None) if t_ctx else tenant_id
+        )
+        eff_limit = (
+            spec.get("limit")
+            if isinstance(spec, dict)
+            else getattr(spec, "limit", None)
+            if spec is not None
+            else kw.get("limit")
+        )
+        eff_offset = (
+            spec.get("offset")
+            if isinstance(spec, dict)
+            else getattr(spec, "offset", None)
+            if spec is not None
+            else kw.get("offset")
+        )
+        conn_fp = (
+            self._connection_cache_fingerprint()
+            if hasattr(self, "_connection_cache_fingerprint")
+            else None
+        )
+        masking_key = (
+            {
+                "patterns": list(sec.privacy.sensitive_column_patterns),
+                "strategy": sec.privacy.masking_strategy,
+                "roles": sorted(str(r).lower() for r in ctx_roles),
+            }
+            if sec is not None
+            else None
+        )
         cache_key = compute_cache_key(
-            target, dialect=self.dialect_name, tenant_id=tenant_id
+            target,
+            dialect=self.dialect_name,
+            tenant_id=eff_tenant,
+            connection_key=conn_fp,
+            user_id=eff_user,
+            masking_key=masking_key,
+            limit=eff_limit,
+            offset=eff_offset,
+            max_rows_limit=sec.execution.max_rows_limit if sec is not None else None,
         )
         cached_res = get_global_cache().get(cache_key)
         if cached_res is not None and isinstance(cached_res, dict):
@@ -962,7 +1145,15 @@ class BaseConnector(ABC):
         use_cache = kwargs.get("use_cache", sec.execution.enable_cache)
         cache_ttl = kwargs.get("cache_ttl", sec.execution.default_ttl_seconds)
         cache_key, cached_result = self._check_cache(
-            spec, sql, params, use_cache, kwargs.get("tenant_id")
+            spec,
+            sql,
+            params,
+            use_cache,
+            kwargs.get("tenant_id"),
+            sec=sec,
+            ctx=ctx,
+            user_id=user_id,
+            kwargs=kwargs,
         )
         if cached_result is not None:
             return cached_result

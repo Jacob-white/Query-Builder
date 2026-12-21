@@ -13,7 +13,6 @@ command name (and alias) to its handler; ``main`` only parses and dispatches.
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
 import sys
@@ -24,22 +23,8 @@ from typing import Any
 from query_builder import __version__
 from query_builder.ast_validator import validate_sql_ast
 from query_builder.compiler import CompilationError, QueryCompiler
+from query_builder.executor import run_coroutine_safely as _run_coroutine_safely
 from query_builder.join_solver import find_join_path
-
-
-def _run_coroutine_safely(coro: Any) -> Any:
-    """Executes a coroutine safely whether or not an event loop is already running."""
-    import concurrent.futures
-
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-
-    if loop and loop.is_running():
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
-    return asyncio.run(coro)
 
 
 def _wants_json(args: argparse.Namespace) -> bool:

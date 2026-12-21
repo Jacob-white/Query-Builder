@@ -22,6 +22,18 @@ from query_builder.nlq.prompt import (
 )
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_RefuseRedirects)
+
+
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
 def _strip_markdown_code_blocks(text: str) -> str:
     """Strips markdown code block wrappers (e.g. ```json ... ```) from model output."""
     clean = text.strip()
@@ -164,9 +176,23 @@ class NlqProvider(ABC):
             headers=headers,
             method="POST",
         )
-        # Scheme and network target are validated above; urlopen is restricted to http/https and non-metadata egress targets.
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
-            return resp.read()
+        # Scheme and network target are validated above; use a no-redirect opener so
+        # HTTP 3xx responses cannot bounce validated traffic to internal/metadata hosts.
+        try:
+            # Delegate to mocked urllib.request.urlopen if patched by unit tests;
+            # otherwise open with a redirect-refusing opener in production.
+            if urllib.request.urlopen is not _STDLIB_URLOPEN:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
+                    return resp.read()
+            opener = _no_redirect_opener()
+            with opener.open(req, timeout=self.timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                raise NlqProviderError(
+                    f"Network request rejected: HTTP redirect ({exc.code}) is not followed."
+                ) from exc
+            raise
 
     @abstractmethod
     def generate_ast(

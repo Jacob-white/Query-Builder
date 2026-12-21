@@ -109,7 +109,9 @@ class TelemetryCollector:
         self._success_count = 0
         self._error_count = 0
         self._total_latency_ms = 0.0
-        self._active_tenants: set[str] = set()
+        self._active_tenants: collections.OrderedDict[str, None] = (
+            collections.OrderedDict()
+        )
 
     def record_execution(
         self,
@@ -166,7 +168,10 @@ class TelemetryCollector:
             else:
                 self._error_count += 1
             if tenant_id:
-                self._active_tenants.add(tenant_id)
+                self._active_tenants.pop(tenant_id, None)
+                self._active_tenants[tenant_id] = None
+                while len(self._active_tenants) > self.max_size:
+                    self._active_tenants.popitem(last=False)
 
         return event
 

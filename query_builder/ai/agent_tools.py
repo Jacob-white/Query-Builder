@@ -25,6 +25,7 @@ from query_builder.models import QuerySpec
 from query_builder.nlq.prompt import serialize_schema_for_prompt
 from query_builder.nlq.service import NlqService
 from query_builder.nlq.validator import NlqAstValidator
+from query_builder.security import clamp_row_limit, scrub_secrets
 
 _SPEC_SCHEMA: dict[str, Any] = {
     **QuerySpec.json_schema(),
@@ -339,10 +340,7 @@ def execute_agent_tool_call(
             return {"success": False, "error": "Missing required argument 'intent'."}
 
         target_dialect = args.get("dialect", dialect) or "postgres"
-        try:
-            limit = int(args.get("limit", 50))
-        except (ValueError, TypeError):
-            limit = 50
+        limit = clamp_row_limit(args.get("limit"), default=50, maximum=1000)
         svc = nlq_service or NlqService(default_provider="mock")
 
         res = svc.translate(
@@ -416,7 +414,9 @@ def execute_agent_tool_call(
                 return {
                     "success": False,
                     "valid": False,
-                    "error": f"Query compilation validation failed: {exc}",
+                    "error": scrub_secrets(
+                        f"Query compilation validation failed: {exc}"
+                    ),
                 }
 
         sec_res = validate_sql_ast(sql_to_check)
@@ -603,7 +603,7 @@ def execute_agent_tool_call(
         params = args.get("params") or []
         connector_name = args.get("connector", "sqlite")
         config = args.get("config") or {}
-        max_rows = int(args.get("max_rows", 50))
+        max_rows = clamp_row_limit(args.get("max_rows"), default=50, maximum=1000)
 
         if isinstance(spec_raw, str):
             with contextlib.suppress(Exception):
@@ -617,7 +617,9 @@ def execute_agent_tool_call(
             spec_obj = spec_raw
             if isinstance(spec_obj, dict):
                 spec_obj = dict(spec_obj)
-                spec_obj["limit"] = min(int(spec_obj.get("limit", max_rows)), max_rows)
+                spec_obj["limit"] = clamp_row_limit(
+                    spec_obj.get("limit", max_rows), default=max_rows, maximum=max_rows
+                )
 
         if not spec_obj and not raw_sql:
             return {
@@ -669,7 +671,7 @@ def execute_agent_tool_call(
                 **res_dict,
             }
         except Exception as exc:
-            return {"success": False, "error": f"Execution error: {exc}"}
+            return {"success": False, "error": scrub_secrets(f"Execution error: {exc}")}
 
     else:
         return {

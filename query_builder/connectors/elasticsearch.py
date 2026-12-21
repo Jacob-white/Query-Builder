@@ -16,6 +16,7 @@ from query_builder.connectors.base import (
     DriverNotInstalledError,
     IntrospectionError,
 )
+from query_builder.connectors.introspection import _quote_dquote
 from query_builder.schema import normalize_schema_snapshot
 
 _MAX_PAGES = 1000
@@ -146,7 +147,7 @@ class ElasticsearchConnector(BaseConnector):
                     t_name = str(row[1] if len(row) >= 4 else row[0])
                     if t_name.startswith("."):  # system / hidden indices
                         continue
-                    cur.execute(f'DESCRIBE "{t_name}"')
+                    cur.execute(f"DESCRIBE {_quote_dquote(t_name)}")
                     col_rows = cur.fetchall()
                     cols = []
                     has_user = False

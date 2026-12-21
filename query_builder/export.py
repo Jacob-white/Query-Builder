@@ -154,53 +154,33 @@ def _generate_xlsx(columns: list[str], rows: list[Any]) -> bytes:
         row_xml_parts.append(f'<row r="{current_row}">{"".join(header_cells)}</row>')
         current_row += 1
 
+    import math
+
+    def _xlsx_cell_xml(ref: str, val: Any) -> str:
+        if val is None:
+            return f'<c r="{ref}"/>'
+        if isinstance(val, bool):
+            b_val = "1" if val else "0"
+            return f'<c r="{ref}" t="b"><v>{b_val}</v></c>'
+        if isinstance(val, (int, float)):
+            if not math.isfinite(float(val)):
+                return f'<c r="{ref}"/>'
+            return f'<c r="{ref}"><v>{val}</v></c>'
+        s_val = _xml_escape(str(val))
+        return f'<c r="{ref}" t="inlineStr"><is><t>{s_val}</t></is></c>'
+
     for row in rows:
         row_cells: list[str] = []
         if isinstance(row, dict):
             for c_idx, col in enumerate(columns):
-                val = row.get(col)
                 ref = f"{_col_letter(c_idx)}{current_row}"
-                if val is None:
-                    row_cells.append(f'<c r="{ref}"/>')
-                elif isinstance(val, bool):
-                    b_val = "1" if val else "0"
-                    row_cells.append(f'<c r="{ref}" t="b"><v>{b_val}</v></c>')
-                elif isinstance(val, (int, float)):
-                    row_cells.append(f'<c r="{ref}"><v>{val}</v></c>')
-                else:
-                    s_val = _xml_escape(str(val))
-                    row_cells.append(
-                        f'<c r="{ref}" t="inlineStr"><is><t>{s_val}</t></is></c>'
-                    )
+                row_cells.append(_xlsx_cell_xml(ref, row.get(col)))
         elif isinstance(row, (list, tuple)):
             for c_idx, val in enumerate(row):
                 ref = f"{_col_letter(c_idx)}{current_row}"
-                if val is None:
-                    row_cells.append(f'<c r="{ref}"/>')
-                elif isinstance(val, bool):
-                    b_val = "1" if val else "0"
-                    row_cells.append(f'<c r="{ref}" t="b"><v>{b_val}</v></c>')
-                elif isinstance(val, (int, float)):
-                    row_cells.append(f'<c r="{ref}"><v>{val}</v></c>')
-                else:
-                    s_val = _xml_escape(str(val))
-                    row_cells.append(
-                        f'<c r="{ref}" t="inlineStr"><is><t>{s_val}</t></is></c>'
-                    )
+                row_cells.append(_xlsx_cell_xml(ref, val))
         else:
-            ref = f"A{current_row}"
-            if row is None:
-                row_cells.append(f'<c r="{ref}"/>')
-            elif isinstance(row, bool):
-                b_val = "1" if row else "0"
-                row_cells.append(f'<c r="{ref}" t="b"><v>{b_val}</v></c>')
-            elif isinstance(row, (int, float)):
-                row_cells.append(f'<c r="{ref}"><v>{row}</v></c>')
-            else:
-                s_val = _xml_escape(str(row))
-                row_cells.append(
-                    f'<c r="{ref}" t="inlineStr"><is><t>{s_val}</t></is></c>'
-                )
+            row_cells.append(_xlsx_cell_xml(f"A{current_row}", row))
 
         row_xml_parts.append(f'<row r="{current_row}">{"".join(row_cells)}</row>')
         current_row += 1

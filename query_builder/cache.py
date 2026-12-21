@@ -25,8 +25,15 @@ def compute_cache_key(
     spec: dict[str, Any] | QuerySpec,
     dialect: str = "postgres",
     tenant_id: Any = None,
+    *,
+    connection_key: Any = None,
+    user_id: Any = None,
+    masking_key: Any = None,
+    limit: int | None = None,
+    offset: int | None = None,
+    max_rows_limit: int | None = None,
 ) -> str:
-    """Computes a deterministic SHA256 cache key from a QuerySpec or dict."""
+    """Computes a deterministic SHA256 cache key from a QuerySpec and execution context."""
     if isinstance(spec, QuerySpec) or hasattr(spec, "__dataclass_fields__"):
         spec_dict: dict[str, Any] = asdict(spec)  # type: ignore[arg-type]  # narrowed to a dataclass by the __dataclass_fields__ check
     elif isinstance(spec, dict):
@@ -34,11 +41,23 @@ def compute_cache_key(
     else:
         spec_dict = {"raw": str(spec)}
 
-    normalized_payload = {
+    normalized_payload: dict[str, Any] = {
         "spec": spec_dict,
         "dialect": dialect.lower().strip(),
         "tenant_id": str(tenant_id) if tenant_id is not None else None,
     }
+    if connection_key is not None:
+        normalized_payload["connection_key"] = connection_key
+    if user_id is not None:
+        normalized_payload["user_id"] = str(user_id)
+    if masking_key is not None:
+        normalized_payload["masking_key"] = masking_key
+    if limit is not None:
+        normalized_payload["limit"] = limit
+    if offset is not None:
+        normalized_payload["offset"] = offset
+    if max_rows_limit is not None:
+        normalized_payload["max_rows_limit"] = max_rows_limit
 
     canonical_json = json.dumps(
         normalized_payload,

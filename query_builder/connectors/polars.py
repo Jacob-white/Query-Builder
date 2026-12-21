@@ -22,6 +22,7 @@ from query_builder.connectors.base import (
     DriverNotInstalledError,
     IntrospectionError,
 )
+from query_builder.connectors.introspection import _quote_dquote
 from query_builder.middleware import (
     LifecycleInterceptor,
     MiddlewarePipeline,
@@ -194,7 +195,9 @@ class PolarsConnector(BaseConnector):
                         )
                 else:
                     # Discover columns by requesting the schema from the lazy frame
-                    lazy_schema = ctx.execute(f'SELECT * FROM "{tbl}"').collect_schema()
+                    lazy_schema = ctx.execute(
+                        f"SELECT * FROM {_quote_dquote(tbl)}"
+                    ).collect_schema()
                     for c_name, c_type in lazy_schema.items():
                         c_str = str(c_name)
                         if c_str == "user_id":

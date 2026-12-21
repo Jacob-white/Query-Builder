@@ -11,6 +11,7 @@ from __future__ import annotations
 import itertools
 import logging
 import re
+from collections.abc import Sequence
 from functools import lru_cache
 from typing import Any, NamedTuple
 
@@ -163,6 +164,40 @@ DEFAULT_RESTRICTED_SCHEMA_NAMES: set[str] = {
 
 # Unambiguous (no nested quantifiers over whitespace): every position has exactly one
 # way to match, and the dot/space run is possessive, so matching is linear.
+_OBFUSCATED_SEP_RE = re.compile(r"[\uff1b\u037e\u2044]")
+_DISALLOWED_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_RECURSIVE_KW_RE = re.compile(r"\bRECURSIVE\b", re.IGNORECASE)
+_SET_SCOPE_RE = re.compile(r"\bSET\s+(?:TRANSACTION|LOCAL)\b", re.IGNORECASE)
+_FORBIDDEN_SQL_RES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (p, re.compile(p, re.IGNORECASE)) for p in FORBIDDEN_SQL_PATTERNS
+)
+_ORIG_SQLPARSE = sqlparse
+_ORIG_SQLPARSE_PARSE = sqlparse.parse if sqlparse is not None else None
+_ORIG_FORBIDDEN_PATTERNS = tuple(FORBIDDEN_SQL_PATTERNS)
+
+
+@lru_cache(maxsize=64)
+def _compile_schema_pattern(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.IGNORECASE)
+
+
+class _LegacyParse(NamedTuple):
+    status: str  # "ok", "empty", "multi", "parse_error", "too_many_tokens"
+    stmt_type: str
+    first_val: str
+    is_cte: bool
+    cte_root: str
+    has_recursive_kw: bool
+    token_count: int
+    variants: tuple[tuple[str, str], ...]
+    has_stacked_semicolon: bool
+    set_scope_ok: bool
+    unquoted_tokens: tuple[tuple[str, bool], ...]
+    variant_tokens: tuple[tuple[_Token, ...], ...]
+    denied_fn_msgs: tuple[str, ...]
+    forbidden_kws: tuple[str, ...]
+
+
 DEFAULT_RESTRICTED_SCHEMA_PATTERNS: list[str] = [
     r"(?<![\w$])[\"`\[]?(PUBLIC|PG_CATALOG|INFORMATION_SCHEMA|MYSQL|PERFORMANCE_SCHEMA|SYS|MSDB|MASTER|SNOWFLAKE)[\"`\]]?\s*\.[\s.]*+[\"`\[]?([a-zA-Z0-9_]+)[\"`\]]?",
 ]
@@ -695,7 +730,7 @@ def _tokenize(text: str) -> list[_Token]:
     return tokens
 
 
-def _read_dotted_name(tokens: list[_Token], i: int) -> tuple[list[str], bool, int]:
+def _read_dotted_name(tokens: Sequence[_Token], i: int) -> tuple[list[str], bool, int]:
     """Reads ``a.b..c`` starting at ``i`` -> (parts, saw_double_dot, next_index)."""
     parts = [tokens[i][1]]
     double_dot = False
@@ -741,7 +776,7 @@ _RESTRICTED_TABLE_MSG = (
 
 
 def _check_relations(
-    tokens: list[_Token], restricted: set[str], violations: list[str]
+    tokens: Sequence[_Token], restricted: set[str], violations: list[str]
 ) -> None:
     """Flags restricted tables in every relation position of the token stream.
 
@@ -822,7 +857,7 @@ def _check_relations(
             i += 1
 
 
-def _check_denied_functions(tokens: list[_Token], violations: list[str]) -> None:
+def _check_denied_functions(tokens: Sequence[_Token], violations: list[str]) -> None:
     for i in range(len(tokens) - 1):
         kind, val = tokens[i]
         if kind == "p" or tokens[i + 1] != ("p", "("):
@@ -847,21 +882,23 @@ def _check_denied_functions(tokens: list[_Token], violations: list[str]) -> None
                 )
 
 
+def _is_ignored_sqlparse_token(tok: Any) -> bool:
+    """Return True if a sqlparse token is whitespace or a non-conditional comment."""
+    if tok.is_whitespace:
+        return True
+    if tok.value.lstrip().startswith("/*!"):
+        return False
+    return bool(
+        isinstance(tok, sqlparse.sql.Comment)
+        or (tok.ttype is not None and tok.ttype in sqlparse.tokens.Comment)
+    )
+
+
 def _extract_cte_root_statement(stmt: sqlparse.sql.Statement) -> str:
     """Finds the root statement keyword (e.g. SELECT, DO, MERGE, DELETE) for a CTE."""
     found_with = False
     in_cte_def = False
-    tokens = [
-        t
-        for t in stmt.tokens
-        if not t.is_whitespace
-        and t.ttype
-        not in (
-            sqlparse.tokens.Comment,
-            sqlparse.tokens.Comment.Single,
-            sqlparse.tokens.Comment.Multiline,
-        )
-    ]
+    tokens = [t for t in stmt.tokens if not _is_ignored_sqlparse_token(t)]
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
@@ -892,14 +929,7 @@ def _extract_cte_root_statement(stmt: sqlparse.sql.Statement) -> str:
                 inner = [
                     it.value.upper().strip('"[]`')
                     for it in tok.tokens
-                    if not it.is_whitespace
-                    and it.ttype
-                    not in (
-                        sqlparse.tokens.Comment,
-                        sqlparse.tokens.Comment.Single,
-                        sqlparse.tokens.Comment.Multiline,
-                    )
-                    and it.value not in ("(", ")")
+                    if not _is_ignored_sqlparse_token(it) and it.value not in ("(", ")")
                 ]
                 return inner[0] if inner else "UNKNOWN"
             return v
@@ -907,52 +937,156 @@ def _extract_cte_root_statement(stmt: sqlparse.sql.Statement) -> str:
     return "UNKNOWN"
 
 
-def _check_variant(
-    stripped: str,
-    masked: str,
-    violations: list[str],
-    *,
-    effective_keywords: set[str],
-    effective_tables: set[str],
-    schema_patterns: list[str],
-    allowed_upper: set[str],
-) -> None:
-    """Runs every text-based check on one lexical interpretation of the query."""
-    # Restricted system/security schemas
-    schema_denied = False
-    for pattern in schema_patterns:
-        for m in re.finditer(pattern, stripped, re.IGNORECASE):
-            if m.lastindex and m.lastindex >= 1:
-                matched_schema = _clean_ident_part(m.group(1))
-            else:
-                matched_schema = _clean_ident_part(m.group(0).split(".", 1)[0])
-            if allowed_upper and matched_schema in allowed_upper:
-                continue
-            schema_denied = True
+def _parse_legacy_uncached(clean: str, max_ast_tokens: int) -> _LegacyParse:
+    """Runs sqlparse + lexical variant extraction for one trimmed SQL string."""
+    empty_parse = _LegacyParse(
+        status="parse_error",
+        stmt_type="ERROR",
+        first_val="",
+        is_cte=False,
+        cte_root="",
+        has_recursive_kw=False,
+        token_count=0,
+        variants=(),
+        has_stacked_semicolon=False,
+        set_scope_ok=False,
+        unquoted_tokens=(),
+        variant_tokens=(),
+        denied_fn_msgs=(),
+        forbidden_kws=(),
+    )
+    try:
+        parsed = sqlparse.parse(clean)
+    except Exception:  # noqa: BLE001
+        logger.debug("sqlparse failed to parse validated SQL", exc_info=True)
+        return empty_parse
+
+    raw_statements = [s for s in parsed if s.value.strip().strip(";")]
+    if len(raw_statements) == 0:
+        return empty_parse._replace(status="empty", stmt_type="NONE")
+    executable_statements = [
+        s
+        for s in raw_statements
+        if any(
+            not _is_ignored_sqlparse_token(t)
+            and not (t.ttype is sqlparse.tokens.Punctuation and t.value.strip() == ";")
+            for t in s.flatten()
+        )
+    ]
+    statements = executable_statements or raw_statements
+    if len(statements) > 1:
+        return empty_parse._replace(status="multi", stmt_type="MULTI_STATEMENT")
+
+    stmt = statements[0]
+    stmt_type = stmt.get_type()
+
+    first_token = None
+    for tok in stmt.tokens:
+        if not _is_ignored_sqlparse_token(tok):
+            first_token = tok
             break
-        if schema_denied:
-            break
-    if schema_denied:
-        violations.append(
-            "Access Denied: Queries may only target allowed analytical datasets."
+
+    first_val = first_token.value.upper() if first_token else ""
+    is_cte = first_val == "WITH"
+    cte_root = _extract_cte_root_statement(stmt) if is_cte else ""
+
+    # Support parenthesized queries like ((SELECT 1))
+    if stmt_type == "UNKNOWN" and clean.startswith("("):
+        for tok in stmt.flatten():
+            if not _is_ignored_sqlparse_token(tok) and tok.value not in ("(", ")"):
+                inner_val = tok.value.upper().strip('"[]`')
+                if inner_val == "SELECT":
+                    stmt_type = "SELECT"
+                elif (
+                    tok.ttype in (Keyword, DML, DDL)
+                    or inner_val in RESTRICTED_MUTATION_KEYWORDS
+                ):
+                    stmt_type = inner_val
+                break
+
+    tokens_list = list(stmt.flatten())
+    token_count = len(tokens_list)
+    if token_count > max_ast_tokens:
+        return _LegacyParse(
+            status="too_many_tokens",
+            stmt_type=stmt_type,
+            first_val=first_val,
+            is_cte=is_cte,
+            cte_root=cte_root,
+            has_recursive_kw=bool(_RECURSIVE_KW_RE.search(clean)),
+            token_count=token_count,
+            variants=(),
+            has_stacked_semicolon=False,
+            set_scope_ok=False,
+            unquoted_tokens=(),
+            variant_tokens=(),
+            denied_fn_msgs=(),
+            forbidden_kws=(),
         )
 
-    tokens = _tokenize(stripped)
-    for kind, val in tokens:
-        if kind == "w" and val in effective_keywords:
-            violations.append(f"Forbidden mutation keyword: '{val}'")
-    _check_relations(tokens, effective_tables, violations)
-    _check_denied_functions(tokens, violations)
+    variants = tuple(_lex_variants(clean))
+    has_stacked = any(
+        len([seg for seg in masked.split(";") if seg.strip()]) > 1
+        for _stripped, masked in variants
+    )
+    set_scope_ok = all(_SET_SCOPE_RE.search(stripped) for stripped, _masked in variants)
 
-    # Regex safety fallback against obfuscated mutations (quoted identifiers masked)
-    for pattern in FORBIDDEN_SQL_PATTERNS:
-        match = re.search(pattern, masked, re.IGNORECASE)
-        if match:
-            matched_kw = " ".join(match.group(0).upper().split())
-            if f"Forbidden mutation keyword: '{matched_kw}'" not in violations:
-                violations.append(
-                    f"Forbidden mutation pattern detected: '{matched_kw}'"
-                )
+    unquoted_toks: list[tuple[str, bool]] = []
+    for tok in tokens_list:
+        if _is_ignored_sqlparse_token(tok) or tok.ttype in (
+            sqlparse.tokens.Literal.String,
+            sqlparse.tokens.Literal.String.Single,
+            sqlparse.tokens.String.Single,
+        ):
+            continue
+        raw_val = tok.value.strip()
+        is_quoted = (
+            (raw_val.startswith('"') and raw_val.endswith('"'))
+            or (raw_val.startswith("`") and raw_val.endswith("`"))
+            or (raw_val.startswith("[") and raw_val.endswith("]"))
+        )
+        if not is_quoted:
+            val = raw_val.upper().strip('"[]`')
+            unquoted_toks.append((val, tok.ttype in (Keyword, DML, DDL)))
+
+    variant_tokens_list: list[tuple[_Token, ...]] = []
+    denied_msgs: list[str] = []
+    forbidden_kws: list[str] = []
+    patterns = (
+        _FORBIDDEN_SQL_RES
+        if tuple(FORBIDDEN_SQL_PATTERNS) == _ORIG_FORBIDDEN_PATTERNS
+        else tuple((p, re.compile(p, re.IGNORECASE)) for p in FORBIDDEN_SQL_PATTERNS)
+    )
+    for stripped, masked in variants:
+        v_toks = tuple(_tokenize(stripped))
+        variant_tokens_list.append(v_toks)
+        _check_denied_functions(v_toks, denied_msgs)
+        for _pat, compiled_pat in patterns:
+            match = compiled_pat.search(masked)
+            if match:
+                forbidden_kws.append(" ".join(match.group(0).upper().split()))
+
+    return _LegacyParse(
+        status="ok",
+        stmt_type=stmt_type,
+        first_val=first_val,
+        is_cte=is_cte,
+        cte_root=cte_root,
+        has_recursive_kw=bool(_RECURSIVE_KW_RE.search(clean)),
+        token_count=token_count,
+        variants=variants,
+        has_stacked_semicolon=has_stacked,
+        set_scope_ok=set_scope_ok,
+        unquoted_tokens=tuple(unquoted_toks),
+        variant_tokens=tuple(variant_tokens_list),
+        denied_fn_msgs=tuple(denied_msgs),
+        forbidden_kws=tuple(forbidden_kws),
+    )
+
+
+@lru_cache(maxsize=512)
+def _parse_legacy_cached(clean: str) -> _LegacyParse:
+    return _parse_legacy_uncached(clean, MAX_AST_TOKENS)
 
 
 def _finalize(
@@ -1041,120 +1175,15 @@ def _pre_parse_safety_check(clean: str, max_sql_length: int) -> dict[str, Any] |
 def _get_syntax_obfuscation_violations(clean: str) -> list[str]:
     violations: list[str] = []
 
-    if re.search(r"[\uff1b\u037e\u2044]", clean):
+    if _OBFUSCATED_SEP_RE.search(clean):
         violations.append("Obfuscated statement separator detected.")
 
-    if any(ord(c) < 32 and c not in ("\t", "\n", "\r") for c in clean):
+    if _DISALLOWED_CTRL_RE.search(clean):
         violations.append("Disallowed control character detected in query string.")
 
     if "/*!" in clean:
         violations.append("Forbidden executable comment syntax ('/*!... */') detected.")
 
-    return violations
-
-
-def _analyze_statement_type(
-    stmt: sqlparse.sql.Statement, clean: str, allow_cte: bool, allow_recursive_cte: bool
-) -> tuple[str, bool, str, str, list[str]]:
-    stmt_type = stmt.get_type()
-    violations: list[str] = []
-
-    # Find the first non-comment, non-whitespace token
-    first_token = None
-    for tok in stmt.tokens:
-        if not tok.is_whitespace and tok.ttype not in (
-            sqlparse.tokens.Comment,
-            sqlparse.tokens.Comment.Single,
-            sqlparse.tokens.Comment.Multiline,
-        ):
-            first_token = tok
-            break
-
-    first_val = first_token.value.upper() if first_token else ""
-    is_cte = first_val == "WITH"
-    cte_root = _extract_cte_root_statement(stmt) if is_cte else ""
-
-    # Support parenthesized queries like ((SELECT 1))
-    if stmt_type == "UNKNOWN" and clean.startswith("("):
-        for tok in stmt.flatten():
-            if (
-                not tok.is_whitespace
-                and tok.ttype
-                not in (
-                    sqlparse.tokens.Comment,
-                    sqlparse.tokens.Comment.Single,
-                    sqlparse.tokens.Comment.Multiline,
-                )
-                and tok.value not in ("(", ")")
-            ):
-                inner_val = tok.value.upper().strip('"[]`')
-                if inner_val == "SELECT":
-                    stmt_type = "SELECT"
-                elif (
-                    tok.ttype in (Keyword, DML, DDL)
-                    or inner_val in RESTRICTED_MUTATION_KEYWORDS
-                ):
-                    stmt_type = inner_val
-                break
-
-    if is_cte:
-        if not allow_cte:
-            violations.append("Common Table Expressions (WITH) are not permitted.")
-        elif not allow_recursive_cte and re.search(
-            r"\bRECURSIVE\b", clean, re.IGNORECASE
-        ):
-            violations.append(
-                "Recursive Common Table Expressions (WITH RECURSIVE) are not permitted."
-            )
-        elif cte_root != "SELECT":
-            violations.append(
-                f"Restricted statement type: {cte_root}. Only SELECT queries are permitted."
-            )
-            stmt_type = cte_root
-        else:
-            stmt_type = "SELECT"
-    elif stmt_type != "SELECT":
-        detected_name = stmt_type if stmt_type else (first_val or "UNKNOWN")
-        violations.append(
-            f"Restricted statement type: {detected_name}. Only SELECT queries are permitted."
-        )
-
-    return stmt_type, is_cte, cte_root, first_val, violations
-
-
-def _inspect_sqlparse_tokens(
-    tokens_list: list[Any], effective_keywords: set[str], set_scope_ok: bool
-) -> list[str]:
-    violations: list[str] = []
-    for tok in tokens_list:
-        if tok.is_whitespace or tok.ttype in (
-            sqlparse.tokens.Comment,
-            sqlparse.tokens.Comment.Single,
-            sqlparse.tokens.Comment.Multiline,
-        ):
-            continue
-        if tok.ttype in (
-            sqlparse.tokens.Literal.String,
-            sqlparse.tokens.Literal.String.Single,
-            sqlparse.tokens.String.Single,
-        ):
-            continue
-
-        raw_val = tok.value.strip()
-        is_quoted = (
-            (raw_val.startswith('"') and raw_val.endswith('"'))
-            or (raw_val.startswith("`") and raw_val.endswith("`"))
-            or (raw_val.startswith("[") and raw_val.endswith("]"))
-        )
-        val = raw_val.upper().strip('"[]`')
-
-        if not is_quoted and (
-            tok.ttype in (Keyword, DML, DDL) or val in effective_keywords
-        ):
-            if val in effective_keywords:
-                violations.append(f"Forbidden mutation keyword: '{val}'")
-            elif val == "SET" and not set_scope_ok:
-                violations.append("Forbidden session modification keyword: 'SET'")
     return violations
 
 
@@ -1211,26 +1240,37 @@ def validate_sql_ast(
         }
 
     # sqlparse's grouping is super-linear in the token count, so bound the work BEFORE
-    # parsing with a cheap linear estimate (never rejects less than the exact check below).
-    estimated_tokens, comment_count = _estimate_token_count(clean, max_ast_tokens)
-    if estimated_tokens > max_ast_tokens:
-        violations.append(
-            f"Query AST token count ({estimated_tokens}) exceeds safety threshold ({max_ast_tokens})."
-        )
-        return _finalize(violations, "UNKNOWN", False, "", "")
-    if comment_count > MAX_COMMENTS:
-        violations.append(
-            f"Query contains too many comments (more than {MAX_COMMENTS}); "
-            "comment-heavy input is rejected to bound parsing cost."
-        )
-        return _finalize(violations, "UNKNOWN", False, "", "")
+    # parsing when input length or comment marker count can possibly cross either threshold.
+    if (
+        len(clean) > max_ast_tokens
+        or (clean.count("--") + clean.count("/*")) > MAX_COMMENTS
+    ):
+        estimated_tokens, comment_count = _estimate_token_count(clean, max_ast_tokens)
+        if estimated_tokens > max_ast_tokens:
+            violations.append(
+                f"Query AST token count ({estimated_tokens}) exceeds safety threshold ({max_ast_tokens})."
+            )
+            return _finalize(violations, "UNKNOWN", False, "", "")
+        if comment_count > MAX_COMMENTS:
+            violations.append(
+                f"Query contains too many comments (more than {MAX_COMMENTS}); "
+                "comment-heavy input is rejected to bound parsing cost."
+            )
+            return _finalize(violations, "UNKNOWN", False, "", "")
 
-    try:
-        parsed = sqlparse.parse(clean)
-    except Exception:  # noqa: BLE001
-        # The result is returned to API clients, so it must not carry parser internals; the
-        # exception is available to operators through debug logging.
-        logger.debug("sqlparse failed to parse validated SQL", exc_info=True)
+    use_cache = (
+        sqlparse is _ORIG_SQLPARSE
+        and getattr(sqlparse, "parse", None) is _ORIG_SQLPARSE_PARSE
+        and max_ast_tokens == MAX_AST_TOKENS
+        and tuple(FORBIDDEN_SQL_PATTERNS) == _ORIG_FORBIDDEN_PATTERNS
+    )
+    legacy = (
+        _parse_legacy_cached(clean)
+        if use_cache
+        else _parse_legacy_uncached(clean, max_ast_tokens)
+    )
+
+    if legacy.status == "parse_error":
         return {
             "valid": False,
             "ast_validated": False,
@@ -1240,9 +1280,7 @@ def validate_sql_ast(
             "injection_risk": "CRITICAL",
             "message": "Query failed AST parsing.",
         }
-
-    statements = [s for s in parsed if s.value.strip().strip(";")]
-    if len(statements) == 0:
+    if legacy.status == "empty":
         return {
             "valid": False,
             "ast_validated": False,
@@ -1252,8 +1290,7 @@ def validate_sql_ast(
             "injection_risk": "NONE",
             "message": "No query provided.",
         }
-
-    if len(statements) > 1:
+    if legacy.status == "multi":
         return {
             "valid": False,
             "ast_validated": True,
@@ -1266,12 +1303,30 @@ def validate_sql_ast(
             "message": "Multiple statements detected. Query chaining is blocked.",
         }
 
-    stmt = statements[0]
+    stmt_type = legacy.stmt_type
+    first_val = legacy.first_val
+    is_cte = legacy.is_cte
+    cte_root = legacy.cte_root
 
-    stmt_type, is_cte, cte_root, first_val, type_violations = _analyze_statement_type(
-        stmt, clean, allow_cte, allow_recursive_cte
-    )
-    violations.extend(type_violations)
+    if is_cte:
+        if not allow_cte:
+            violations.append("Common Table Expressions (WITH) are not permitted.")
+        elif not allow_recursive_cte and legacy.has_recursive_kw:
+            violations.append(
+                "Recursive Common Table Expressions (WITH RECURSIVE) are not permitted."
+            )
+        elif cte_root != "SELECT":
+            violations.append(
+                f"Restricted statement type: {cte_root}. Only SELECT queries are permitted."
+            )
+            stmt_type = cte_root
+        else:
+            stmt_type = "SELECT"
+    elif stmt_type != "SELECT":
+        detected_name = stmt_type if stmt_type else (first_val or "UNKNOWN")
+        violations.append(
+            f"Restricted statement type: {detected_name}. Only SELECT queries are permitted."
+        )
 
     effective_keywords = (
         restricted_keywords
@@ -1294,48 +1349,58 @@ def validate_sql_ast(
         else set()
     )
 
-    tokens_list = list(stmt.flatten())
-    if len(tokens_list) > max_ast_tokens:
+    if legacy.status == "too_many_tokens" or legacy.token_count > max_ast_tokens:
         # Early return: do not spend more CPU on an input that is already rejected.
         violations.append(
-            f"Query AST token count ({len(tokens_list)}) exceeds safety threshold ({max_ast_tokens})."
+            f"Query AST token count ({legacy.token_count}) exceeds safety threshold ({max_ast_tokens})."
         )
         return _finalize(violations, stmt_type, is_cte, cte_root, first_val)
 
-    # Lex ONCE per dialect interpretation (backslash escapes, `#` comments, dollar
-    # quoting, [bracket] identifiers, nested comments, MySQL `--` rule) and validate
-    # every distinct interpretation; the union of violations is reported (fail-closed).
-    variants = _lex_variants(clean)
-    for _stripped, masked in variants:
-        # A `;` that is code (not inside any literal/comment/quoted identifier) under ANY
-        # interpretation, followed by more code, is a stacked statement.
-        if len([seg for seg in masked.split(";") if seg.strip()]) > 1:
-            violations.append(
-                "Multiple statements detected. Semicolon query chaining is not permitted."
-            )
-            break
-
-    set_scope_ok = all(
-        re.search(r"\bSET\s+(?:TRANSACTION|LOCAL)\b", stripped, re.IGNORECASE)
-        for stripped, _masked in variants
-    )
-
-    # Deep token inspection for mutation keywords (sqlparse's own lexing of the raw text)
-    mutation_violations = _inspect_sqlparse_tokens(
-        tokens_list, effective_keywords, set_scope_ok
-    )
-    violations.extend(mutation_violations)
-
-    for stripped, masked in variants:
-        _check_variant(
-            stripped,
-            masked,
-            violations,
-            effective_keywords=effective_keywords,
-            effective_tables=effective_tables,
-            schema_patterns=schema_patterns,
-            allowed_upper=allowed_upper,
+    if legacy.has_stacked_semicolon:
+        violations.append(
+            "Multiple statements detected. Semicolon query chaining is not permitted."
         )
+
+    set_scope_ok = legacy.set_scope_ok
+
+    for val, is_kw in legacy.unquoted_tokens:
+        if is_kw or val in effective_keywords:
+            if val in effective_keywords:
+                violations.append(f"Forbidden mutation keyword: '{val}'")
+            elif val == "SET" and not set_scope_ok:
+                violations.append("Forbidden session modification keyword: 'SET'")
+
+    for (stripped, _masked), v_toks in zip(
+        legacy.variants, legacy.variant_tokens, strict=False
+    ):
+        schema_denied = False
+        for pattern in schema_patterns:
+            compiled_pat = _compile_schema_pattern(pattern)
+            for m in compiled_pat.finditer(stripped):
+                if m.lastindex and m.lastindex >= 1:
+                    matched_schema = _clean_ident_part(m.group(1))
+                else:
+                    matched_schema = _clean_ident_part(m.group(0).split(".", 1)[0])
+                if allowed_upper and matched_schema in allowed_upper:
+                    continue
+                schema_denied = True
+                break
+            if schema_denied:
+                break
+        if schema_denied:
+            violations.append(
+                "Access Denied: Queries may only target allowed analytical datasets."
+            )
+
+        for kind, val in v_toks:
+            if kind == "w" and val in effective_keywords:
+                violations.append(f"Forbidden mutation keyword: '{val}'")
+        _check_relations(v_toks, effective_tables, violations)
+
+    violations.extend(legacy.denied_fn_msgs)
+    for matched_kw in legacy.forbidden_kws:
+        if f"Forbidden mutation keyword: '{matched_kw}'" not in violations:
+            violations.append(f"Forbidden mutation pattern detected: '{matched_kw}'")
 
     legacy_violations = list(dict.fromkeys(violations))
     ast_violations = evaluate_policy(

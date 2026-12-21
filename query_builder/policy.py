@@ -248,6 +248,90 @@ def _is_column_masked(
         return False
 
 
+def _spec_item_dict(item: Any) -> dict[str, Any]:
+    """Normalizes a spec sub-item (dict or dataclass/object) into a plain dict."""
+    if isinstance(item, dict):
+        return item
+    if hasattr(item, "__dict__"):
+        return {k: v for k, v in item.__dict__.items() if not k.startswith("_")}
+    return {}
+
+
+def _iter_case_when_refs(cw_spec: Any, base_table: str) -> list[tuple[str | None, str]]:
+    """Extracts all `(table_hint, column)` references from a `case_when` expression spec."""
+    refs: list[tuple[str | None, str]] = []
+    cw_dict = _spec_item_dict(cw_spec)
+    for branch in cw_dict.get("branches") or []:
+        b_dict = _spec_item_dict(branch)
+        cond = _spec_item_dict(b_dict.get("condition"))
+        if cond:
+            c_expr = cond.get("expression") or cond.get("raw_expression")
+            if isinstance(c_expr, str) and c_expr:
+                refs.extend(_extract_columns_from_expression(c_expr, base_table))
+            c_col = cond.get("column") or cond.get("field")
+            if isinstance(c_col, str) and c_col:
+                c_tbl = (
+                    cond.get("table")
+                    or cond.get("tablePrefix")
+                    or cond.get("table_prefix")
+                )
+                refs.append((c_tbl, c_col))
+        then_col = b_dict.get("then_column")
+        if isinstance(then_col, str) and then_col:
+            refs.append((None, then_col))
+        then_expr = b_dict.get("then_expression")
+        if isinstance(then_expr, str) and then_expr:
+            refs.extend(_extract_columns_from_expression(then_expr, base_table))
+    else_col = cw_dict.get("else_column")
+    if isinstance(else_col, str) and else_col:
+        refs.append((None, else_col))
+    return refs
+
+
+def _iter_window_refs(wf_spec: Any) -> list[tuple[str | None, str]]:
+    """Extracts all `(table_hint, column)` references from a window function spec."""
+    refs: list[tuple[str | None, str]] = []
+    wf_dict = _spec_item_dict(wf_spec)
+    for arg in wf_dict.get("arguments") or []:
+        if isinstance(arg, str) and arg and arg != "*":
+            refs.append((None, arg))
+    for part in wf_dict.get("partition_by") or []:
+        if isinstance(part, str) and part:
+            refs.append((None, part))
+    for ob in wf_dict.get("order_by") or []:
+        ob_dict = _spec_item_dict(ob)
+        col = ob_dict.get("column") or ob_dict.get("field")
+        if isinstance(col, str) and col:
+            tbl = (
+                ob_dict.get("table")
+                or ob_dict.get("tablePrefix")
+                or ob_dict.get("table_prefix")
+            )
+            refs.append((tbl, col))
+    return refs
+
+
+def _iter_search_refs(spec_dict: dict[str, Any]) -> list[tuple[str | None, str]]:
+    """Extracts all `(table_hint, column)` references from vector/hybrid search clauses."""
+    refs: list[tuple[str | None, str]] = []
+    vs = spec_dict.get("vector_search")
+    if vs:
+        vs_dict = _spec_item_dict(vs)
+        v_col = vs_dict.get("column", "embedding")
+        if isinstance(v_col, str) and v_col:
+            refs.append((None, v_col))
+    hs = spec_dict.get("hybrid_search")
+    if hs:
+        hs_dict = _spec_item_dict(hs)
+        hv_col = hs_dict.get("vector_column", "embedding")
+        if isinstance(hv_col, str) and hv_col:
+            refs.append((None, hv_col))
+        for tc in hs_dict.get("text_columns") or []:
+            if isinstance(tc, str) and tc:
+                refs.append((None, tc))
+    return refs
+
+
 def apply_security_policy(
     spec: dict[str, Any] | QuerySpec,
     schema: dict[str, Any] | SchemaSnapshot | None = None,
@@ -324,16 +408,14 @@ def apply_security_policy(
     else:
         active_defined_ctes = set(defined_ctes)
 
-    # Recursively apply security policy to CTEs
+    # Recursively apply security policy to CTEs sequentially so a CTE cannot
+    # shadow an unapproved/restricted base table inside its own body.
     ctes = spec_dict.get("ctes")
     if ctes and isinstance(ctes, list):
         for cte in ctes:
             c_name = (
                 cte.get("name") if isinstance(cte, dict) else getattr(cte, "name", None)
             )
-            if c_name and isinstance(c_name, str):
-                active_defined_ctes.add(c_name.strip().lower())
-        for cte in ctes:
             c_query = (
                 cte.get("query")
                 if isinstance(cte, dict)
@@ -351,6 +433,8 @@ def apply_security_policy(
                     cte["query"] = transformed_query
                 elif hasattr(cte, "query"):
                     cte.query = transformed_query
+            if c_name and isinstance(c_name, str):
+                active_defined_ctes.add(c_name.strip().lower())
 
     # Recursively apply security policy to set operations
     set_ops = spec_dict.get("set_operations")
@@ -476,7 +560,7 @@ def apply_security_policy(
 
     for tbl in referenced_tables:
         clean_tbl = tbl.split(".")[-1].lower()
-        if clean_tbl in active_defined_ctes:
+        if "." not in tbl and clean_tbl in active_defined_ctes:
             continue
         if active_policy.restricted_tables:
             for r in active_policy.restricted_tables:
@@ -615,7 +699,7 @@ def apply_security_policy(
     if active_policy.row_level_filters:
         for tbl in referenced_tables:
             clean_tbl = tbl.split(".")[-1].lower()
-            if clean_tbl in active_defined_ctes:
+            if "." not in tbl and clean_tbl in active_defined_ctes:
                 continue
             rules = (
                 active_policy.row_level_filters.get(tbl)
@@ -713,6 +797,12 @@ def apply_security_policy(
                         if isinstance(c, str):
                             _check_clac_restricted(None, c)
                         elif isinstance(c, dict):
+                            cw = c.get("case_when")
+                            if cw is not None:
+                                for cw_tbl, cw_col in _iter_case_when_refs(
+                                    cw, clean_base_table
+                                ):
+                                    _check_clac_restricted(cw_tbl, cw_col)
                             expr = c.get("expression") or c.get("raw_expression")
                             if expr and isinstance(expr, str):
                                 expr_cols = _extract_columns_from_expression(
@@ -763,6 +853,13 @@ def apply_security_policy(
                             _check_clac_restricted(None, ob.split()[0])
                         else:
                             _check_filter_clac(ob)
+
+                    for wf in spec_dict.get("window_functions", []):
+                        for wf_tbl, wf_col in _iter_window_refs(wf):
+                            _check_clac_restricted(wf_tbl, wf_col)
+
+                    for s_tbl, s_col in _iter_search_refs(spec_dict):
+                        _check_clac_restricted(s_tbl, s_col)
 
     # 5. Column Masking
     if active_policy.column_masking or active_policy.sensitive_column_patterns:
@@ -858,6 +955,21 @@ def apply_security_policy(
                     else:
                         new_cols.append(c)
                 elif isinstance(c, dict):
+                    cw = c.get("case_when")
+                    if cw is not None:
+                        for cw_tbl, cw_col in _iter_case_when_refs(cw, base_table):
+                            if _is_column_masked(
+                                cw_tbl,
+                                cw_col,
+                                base_table,
+                                active_policy,
+                                compiled_patterns,
+                                alias_map=alias_map,
+                                referenced_tables=referenced_tables,
+                            ):
+                                raise SecurityError(
+                                    f"Access to masked column '{cw_col}' in case_when is forbidden."
+                                )
                     expr = c.get("expression") or c.get("raw_expression")
                     if expr and isinstance(expr, str):
                         expr_cols = _extract_columns_from_expression(expr, base_table)
@@ -1075,5 +1187,34 @@ def apply_security_policy(
                                 raise SecurityError(
                                     f"Filtering or sorting on masked column '{col}' is forbidden."
                                 )
+
+            for wf in spec_dict.get("window_functions", []):
+                for wf_tbl, wf_col in _iter_window_refs(wf):
+                    if _is_column_masked(
+                        wf_tbl,
+                        wf_col,
+                        base_table,
+                        active_policy,
+                        compiled_patterns,
+                        alias_map=alias_map,
+                        referenced_tables=referenced_tables,
+                    ):
+                        raise SecurityError(
+                            f"Access to masked column '{wf_col}' in window_functions is forbidden."
+                        )
+
+            for s_tbl, s_col in _iter_search_refs(spec_dict):
+                if _is_column_masked(
+                    s_tbl,
+                    s_col,
+                    base_table,
+                    active_policy,
+                    compiled_patterns,
+                    alias_map=alias_map,
+                    referenced_tables=referenced_tables,
+                ):
+                    raise SecurityError(
+                        f"Access to masked column '{s_col}' in search is forbidden."
+                    )
 
     return spec_dict

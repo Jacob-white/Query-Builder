@@ -172,6 +172,68 @@ AGGREGATE_MAP = {
 #: window functions whose value is the same for every row of a partition (no ORDER BY needed)
 _WHOLE_PARTITION_AGGREGATES = frozenset({"SUM", "AVG", "COUNT", "MIN", "MAX"})
 
+_EXTRA_AGGREGATE_NAMES = frozenset(
+    {
+        "SUM",
+        "COUNT",
+        "AVG",
+        "MIN",
+        "MAX",
+        "STDDEV",
+        "STDDEV_POP",
+        "STDDEV_SAMP",
+        "VAR_POP",
+        "VAR_SAMP",
+        "VARIANCE",
+        "MEDIAN",
+        "PERCENTILE_CONT",
+        "PERCENTILE_DISC",
+        "APPROX_COUNT_DISTINCT",
+        "GROUP_CONCAT",
+        "STRING_AGG",
+        "ARRAY_AGG",
+    }
+)
+
+
+def _node_has_aggregate(node: Any, exp_mod: Any) -> bool:
+    """Recursively checks whether an AST node contains an aggregate (excluding window/subquery scopes)."""
+    if isinstance(node, (exp_mod.Window, exp_mod.Subquery, exp_mod.Select)):
+        return False
+    if isinstance(node, exp_mod.AggFunc):
+        return True
+    if (
+        isinstance(node, exp_mod.Anonymous)
+        and str(node.name).upper() in _EXTRA_AGGREGATE_NAMES
+    ):
+        return True
+    for child in node.iter_expressions():
+        if _node_has_aggregate(child, exp_mod):
+            return True
+    return False
+
+
+def _expression_has_aggregate(expr: str, dialect_name: str) -> bool:
+    """Detects aggregate calls in a SQL expression via AST traversal, ignoring literals and windows."""
+    from query_builder import sql_ast
+
+    if sql_ast.sqlglot is not None and sql_ast.exp is not None:
+        dialects = sql_ast.resolve_dialects(dialect_name)
+        read_dialect = dialects[0] if dialects else None
+        try:
+            parsed = sql_ast._parse(f"SELECT {expr}", read_dialect)
+        except Exception:  # noqa: BLE001
+            parsed = []
+        root = parsed[0] if parsed else None
+        if root is not None and isinstance(root, sql_ast.exp.Select):
+            return any(
+                _node_has_aggregate(proj, sql_ast.exp) for proj in root.expressions
+            )
+    import re
+
+    return bool(re.search(r"\b(SUM|COUNT|AVG|MIN|MAX)\b", expr, re.IGNORECASE))
+
+
 OPERATOR_MAP = {
     "eq": "=",
     "=": "=",
@@ -2002,7 +2064,8 @@ class QueryCompiler:
             from query_builder.ast_validator import validate_sql_ast
 
             val_res = validate_sql_ast(
-                f"SELECT {expr} FROM {self.dialect.quote_identifier(self._clean_base or 't')}"
+                f"SELECT {expr} FROM {self.dialect.quote_identifier(self._clean_base or 't')}",
+                dialect=self.dialect.name,
             )
             if not val_res.get("valid") or not val_res.get("is_read_only"):
                 violations = val_res.get(
@@ -2015,13 +2078,7 @@ class QueryCompiler:
             expr_alias = (
                 col_item.get("alias") or f"expr_{len(self.select_clause_items) + 1}"
             )
-            import re
-
-            if re.search(
-                r"\b(SUM|COUNT|AVG|MIN|MAX|STRING_AGG|ARRAY_AGG|GROUP_CONCAT|LISTAGG|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|MEDIAN|PERCENTILE_CONT|PERCENTILE_DISC|BOOL_AND|BOOL_OR|ANY_VALUE|BIT_AND|BIT_OR|BIT_XOR)\b",
-                expr,
-                re.IGNORECASE,
-            ):
+            if _expression_has_aggregate(expr, self.dialect.name):
                 self.has_aggregation = True
                 self._add_select(expr, expr_alias)
             else:

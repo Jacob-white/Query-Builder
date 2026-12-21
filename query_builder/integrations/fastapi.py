@@ -606,19 +606,7 @@ def create_query_builder_router(
                 else:
                     active_spec = target_spec
 
-                if target_spec.get("ctes"):
-                    effective_capabilities.require_feature("ctes")
-                if target_spec.get("window_functions"):
-                    effective_capabilities.require_feature("window_functions")
-                if (
-                    target_spec.get("rollup")
-                    or target_spec.get("cube")
-                    or target_spec.get("grouping_sets")
-                    or target_spec.get("pivot")
-                ):
-                    effective_capabilities.require_feature("analytical_grouping")
-                if target_spec.get("vector_search") or target_spec.get("hybrid_search"):
-                    effective_capabilities.require_feature("vector_search")
+                effective_capabilities.require_spec_features(target_spec)
 
                 exec_kwargs: dict[str, Any] = {}
                 if payload.timeout_ms is not None:
@@ -710,19 +698,7 @@ def create_query_builder_router(
                     status_code=400,
                     detail="Missing required 'table' in query specification.",
                 )
-            if payload.spec.get("ctes"):
-                effective_capabilities.require_feature("ctes")
-            if payload.spec.get("window_functions"):
-                effective_capabilities.require_feature("window_functions")
-            if (
-                payload.spec.get("rollup")
-                or payload.spec.get("cube")
-                or payload.spec.get("grouping_sets")
-                or payload.spec.get("pivot")
-            ):
-                effective_capabilities.require_feature("analytical_grouping")
-            if payload.spec.get("vector_search") or payload.spec.get("hybrid_search"):
-                effective_capabilities.require_feature("vector_search")
+            effective_capabilities.require_spec_features(payload.spec)
             if policy is not None or tenant_ctx is not None:
                 active_spec = apply_security_policy(
                     payload.spec,
@@ -787,7 +763,8 @@ def create_query_builder_router(
                     stream_iter,
                     media_type=mime_type,
                     headers={
-                        "Content-Disposition": f'attachment; filename="export.{ext}"'
+                        "Content-Disposition": f'attachment; filename="export.{ext}"',
+                        "X-Content-Type-Options": "nosniff",
                     },
                 )
 
@@ -798,7 +775,10 @@ def create_query_builder_router(
             return Response(
                 content=content_bytes,
                 media_type=mime_type,
-                headers={"Content-Disposition": f'attachment; filename="export.{ext}"'},
+                headers={
+                    "Content-Disposition": f'attachment; filename="export.{ext}"',
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
         except HTTPException:
             raise
@@ -825,7 +805,10 @@ def create_query_builder_router(
             return StreamingResponse(
                 stream_iter,
                 media_type=mime_type,
-                headers={"Content-Disposition": f'attachment; filename="export.{ext}"'},
+                headers={
+                    "Content-Disposition": f'attachment; filename="export.{ext}"',
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
         except HTTPException:
             raise
@@ -1047,6 +1030,7 @@ def create_query_builder_router(
                     schema=schema_data,
                     dialect=dialect_str,
                     options=payload.options,
+                    strict=True,
                 )
                 raw_spec = dict(ai_res.spec)
                 explanation = ai_res.explanation
@@ -1101,6 +1085,15 @@ def create_query_builder_router(
                 capabilities=effective_capabilities,
             )
             final_sql, final_params = compiler.compile()[0:2]
+            val_res = validate_sql_ast(final_sql, dialect=dialect_str)
+            if not val_res.get("valid") or not val_res.get("is_read_only"):
+                violations = val_res.get(
+                    "violations", ["Query failed AST safety validation."]
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Security violation: {'; '.join(violations)}",
+                )
             if not follow_ups_list:
                 tbl_for_sug = str(raw_spec.get("table") or "records")
                 cur_limit = raw_spec.get("limit", 50)
@@ -1121,6 +1114,8 @@ def create_query_builder_router(
                 "provider": used_provider,
                 "model": used_model,
             }
+        except HTTPException:
+            raise
         except DisabledFeatureError as exc:
             raise HTTPException(
                 status_code=403,

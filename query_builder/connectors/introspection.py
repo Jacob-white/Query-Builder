@@ -23,6 +23,24 @@ def _is_valid_identifier(name: str) -> bool:
     return bool(re.match(r"^[a-zA-Z0-9_-]+$", name))
 
 
+def _quote_backtick(identifier: str) -> str:
+    """Safely backtick-quote a SQL identifier, escaping embedded backticks."""
+    return "`" + str(identifier).replace("`", "``") + "`"
+
+
+def _quote_dquote(identifier: str) -> str:
+    """Safely double-quote a SQL identifier, escaping embedded double quotes."""
+    return '"' + str(identifier).replace('"', '""') + '"'
+
+
+def _safe_unquoted_token(value: str, pattern: str, label: str) -> str:
+    """Validate an unquoted engine identifier token against a strict allow-list regex."""
+    text = str(value)
+    if not re.fullmatch(pattern, text):
+        raise ValueError(f"Unsafe {label} identifier: {value!r}")
+    return text
+
+
 def introspect_sqlite(cursor: Any, filter_sensitive: bool = True) -> dict[str, Any]:
     """
     Introspects SQLite schema using sqlite_master, PRAGMA table_info,
@@ -1232,7 +1250,7 @@ def introspect_sparksql(
             cur = cursor_or_session.cursor()
             own_cur = True
         try:
-            cur.execute(f"SHOW TABLES IN `{schema_name}`;")
+            cur.execute(f"SHOW TABLES IN {_quote_backtick(schema_name)};")
             table_rows = cur.fetchall()
             table_names = []
             for r in table_rows:
@@ -1302,7 +1320,9 @@ def introspect_sparksql(
         if not batch_success:
             for tbl in table_names:
                 with contextlib.suppress(Exception):
-                    cur.execute(f"DESCRIBE TABLE `{schema_name}`.`{tbl}`;")
+                    cur.execute(
+                        f"DESCRIBE TABLE {_quote_backtick(schema_name)}.{_quote_backtick(tbl)};"
+                    )
                     col_rows = cur.fetchall()
                     for cr in col_rows:
                         if cr and cr[0] and not str(cr[0]).startswith("#"):
@@ -1500,7 +1520,7 @@ def introspect_tdengine(
 
     try:
         try:
-            cursor.execute(f"SHOW `{database}`.TABLES;")
+            cursor.execute(f"SHOW {_quote_backtick(database)}.TABLES;")
         except Exception:  # noqa: BLE001
             cursor.execute("SHOW TABLES;")
         table_rows = cursor.fetchall()
@@ -1576,7 +1596,9 @@ def introspect_tdengine(
             batch_cols_map: dict[str, list[dict[str, Any]]] = {}
             try:
                 if len(batch) > 1 and hasattr(cursor, "nextset"):
-                    query = "".join(f"DESCRIBE `{tbl}`;" for tbl in batch)
+                    query = "".join(
+                        f"DESCRIBE {_quote_backtick(tbl)};" for tbl in batch
+                    )
                     cursor.execute(query)
                     for tbl in batch:
                         col_rows = cursor.fetchall()
@@ -2448,7 +2470,9 @@ def introspect_doris(
                     batch_cols_map: dict[str, list[dict[str, Any]]] = {}
                     try:
                         if len(batch) > 1 and hasattr(cursor, "nextset"):
-                            query = "".join(f"DESCRIBE `{tbl}`;" for tbl in batch)
+                            query = "".join(
+                                f"DESCRIBE {_quote_backtick(tbl)};" for tbl in batch
+                            )
                             cursor.execute(query)
                             for tbl in batch:
                                 col_rows = cursor.fetchall()
@@ -2486,7 +2510,7 @@ def introspect_doris(
 
                     if not success:
                         for tbl in batch:
-                            cursor.execute(f"DESCRIBE `{tbl}`;")
+                            cursor.execute(f"DESCRIBE {_quote_backtick(tbl)};")
                             col_rows = cursor.fetchall()
                             for r in col_rows:
                                 c_name = str(r[0])
@@ -2537,15 +2561,44 @@ def introspect_doris(
         ) from exc
 
 
-def introspect_impala(
-    cursor: Any, database: str = "default", filter_sensitive: bool = True
+def _introspect_hive_style(
+    cursor: Any,
+    database: str,
+    filter_sensitive: bool,
+    engine_label: str,
 ) -> dict[str, Any]:
-    """Introspects Apache Impala schema using SHOW TABLES and DESCRIBE."""
+    """Shared HiveServer2-style schema introspection for Impala, Hive, and Kyuubi."""
     if not _is_valid_identifier(database):
         raise IntrospectionError(f"Invalid database identifier: {database}")
 
+    def _parse_hive_cols(
+        rows: list[Any], *, track_user: bool = False
+    ) -> tuple[list[dict[str, Any]], bool]:
+        parsed: list[dict[str, Any]] = []
+        has_user = False
+        for r in rows:
+            c_name = str(r[0]).strip()
+            if not c_name or c_name.startswith("#"):
+                continue
+            if filter_sensitive and _is_sensitive_column(c_name):
+                continue
+            d_type = str(r[1]).strip() if len(r) > 1 and r[1] else "string"
+            comment = str(r[2]).strip() if len(r) > 2 and r[2] else None
+            if track_user and c_name == "user_id":
+                has_user = True
+            parsed.append(
+                {
+                    "name": c_name,
+                    "data_type": d_type,
+                    "is_nullable": True,
+                    "is_primary": c_name == "id",
+                    "comment": comment,
+                }
+            )
+        return parsed, has_user
+
     try:
-        cursor.execute(f"SHOW TABLES IN `{database}`;")
+        cursor.execute(f"SHOW TABLES IN {_quote_backtick(database)};")
         table_rows = cursor.fetchall()
         table_names = [r[0] for r in table_rows if r and r[0]]
 
@@ -2557,29 +2610,15 @@ def introspect_impala(
             batch_cols_map: dict[str, list[dict[str, Any]]] = {}
             try:
                 if len(batch) > 1 and hasattr(cursor, "nextset"):
-                    query = "".join(f"DESCRIBE `{database}`.`{tbl}`;" for tbl in batch)
+                    query = "".join(
+                        f"DESCRIBE {_quote_backtick(database)}.{_quote_backtick(tbl)};"
+                        for tbl in batch
+                    )
                     cursor.execute(query)
                     for tbl in batch:
-                        col_rows = cursor.fetchall()
-                        for r in col_rows:
-                            c_name = str(r[0]).strip()
-                            if not c_name or c_name.startswith("#"):
-                                continue
-                            if filter_sensitive and _is_sensitive_column(c_name):
-                                continue
-                            d_type = (
-                                str(r[1]).strip() if len(r) > 1 and r[1] else "string"
-                            )
-                            comment = str(r[2]).strip() if len(r) > 2 and r[2] else None
-                            batch_cols_map.setdefault(tbl, []).append(
-                                {
-                                    "name": c_name,
-                                    "data_type": d_type,
-                                    "is_nullable": True,
-                                    "is_primary": c_name == "id",
-                                    "comment": comment,
-                                }
-                            )
+                        cols, _ = _parse_hive_cols(cursor.fetchall())
+                        if cols:
+                            batch_cols_map[tbl] = cols
                         if cursor.nextset() is None:
                             break
                     success = True
@@ -2596,29 +2635,12 @@ def introspect_impala(
 
             if not success:
                 for tbl in batch:
-                    cursor.execute(f"DESCRIBE `{database}`.`{tbl}`;")
-                    col_rows = cursor.fetchall()
-                    cols: list[dict[str, Any]] = []
-                    has_user = False
-                    for r in col_rows:
-                        c_name = str(r[0]).strip()
-                        if not c_name or c_name.startswith("#"):
-                            continue
-                        if filter_sensitive and _is_sensitive_column(c_name):
-                            continue
-                        d_type = str(r[1]).strip() if len(r) > 1 and r[1] else "string"
-                        comment = str(r[2]).strip() if len(r) > 2 and r[2] else None
-                        if c_name == "user_id":
-                            has_user = True
-                        cols.append(
-                            {
-                                "name": c_name,
-                                "data_type": d_type,
-                                "is_nullable": True,
-                                "is_primary": c_name == "id",
-                                "comment": comment,
-                            }
-                        )
+                    cursor.execute(
+                        f"DESCRIBE {_quote_backtick(database)}.{_quote_backtick(tbl)};"
+                    )
+                    cols, has_user = _parse_hive_cols(
+                        cursor.fetchall(), track_user=True
+                    )
                     tables[tbl] = {
                         "name": tbl,
                         "columns": cols,
@@ -2637,216 +2659,29 @@ def introspect_impala(
         )
     except Exception as exc:
         raise IntrospectionError(
-            f"Failed to introspect Apache Impala database '{database}': {exc}"
+            f"Failed to introspect {engine_label} database '{database}': {exc}"
         ) from exc
+
+
+def introspect_impala(
+    cursor: Any, database: str = "default", filter_sensitive: bool = True
+) -> dict[str, Any]:
+    """Introspects Apache Impala schema using SHOW TABLES and DESCRIBE."""
+    return _introspect_hive_style(cursor, database, filter_sensitive, "Apache Impala")
 
 
 def introspect_hive(
     cursor: Any, database: str = "default", filter_sensitive: bool = True
 ) -> dict[str, Any]:
     """Introspects Apache Hive lakehouse schema via HiveServer2 metadata."""
-    if not _is_valid_identifier(database):
-        raise IntrospectionError(f"Invalid database identifier: {database}")
-
-    try:
-        cursor.execute(f"SHOW TABLES IN `{database}`;")
-        table_rows = cursor.fetchall()
-        table_names = [r[0] for r in table_rows if r and r[0]]
-
-        tables: dict[str, dict[str, Any]] = {}
-        batch_size = 100
-        for i in range(0, len(table_names), batch_size):
-            batch = table_names[i : i + batch_size]
-            success = False
-            batch_cols_map: dict[str, list[dict[str, Any]]] = {}
-            try:
-                if len(batch) > 1 and hasattr(cursor, "nextset"):
-                    query = "".join(f"DESCRIBE `{database}`.`{tbl}`;" for tbl in batch)
-                    cursor.execute(query)
-                    for tbl in batch:
-                        col_rows = cursor.fetchall()
-                        for r in col_rows:
-                            c_name = str(r[0]).strip()
-                            if not c_name or c_name.startswith("#"):
-                                continue
-                            if filter_sensitive and _is_sensitive_column(c_name):
-                                continue
-                            d_type = (
-                                str(r[1]).strip() if len(r) > 1 and r[1] else "string"
-                            )
-                            comment = str(r[2]).strip() if len(r) > 2 and r[2] else None
-                            batch_cols_map.setdefault(tbl, []).append(
-                                {
-                                    "name": c_name,
-                                    "data_type": d_type,
-                                    "is_nullable": True,
-                                    "is_primary": c_name == "id",
-                                    "comment": comment,
-                                }
-                            )
-                        if cursor.nextset() is None:
-                            break
-                    success = True
-                    for k, v in batch_cols_map.items():
-                        tables[k] = {
-                            "name": k,
-                            "columns": v,
-                            "has_user_id": any(c["name"] == "user_id" for c in v),
-                            "user_col": "user_id",
-                            "comment": None,
-                        }
-            except Exception:  # noqa: BLE001, S110
-                pass
-
-            if not success:
-                for tbl in batch:
-                    cursor.execute(f"DESCRIBE `{database}`.`{tbl}`;")
-                    col_rows = cursor.fetchall()
-                    cols: list[dict[str, Any]] = []
-                    has_user = False
-                    for r in col_rows:
-                        c_name = str(r[0]).strip()
-                        if not c_name or c_name.startswith("#"):
-                            continue
-                        if filter_sensitive and _is_sensitive_column(c_name):
-                            continue
-                        d_type = str(r[1]).strip() if len(r) > 1 and r[1] else "string"
-                        comment = str(r[2]).strip() if len(r) > 2 and r[2] else None
-                        if c_name == "user_id":
-                            has_user = True
-                        cols.append(
-                            {
-                                "name": c_name,
-                                "data_type": d_type,
-                                "is_nullable": True,
-                                "is_primary": c_name == "id",
-                                "comment": comment,
-                            }
-                        )
-                    tables[tbl] = {
-                        "name": tbl,
-                        "columns": cols,
-                        "has_user_id": has_user,
-                        "user_col": "user_id",
-                        "comment": None,
-                    }
-
-        raw_snapshot = {
-            "tables": tables,
-            "foreign_keys": [],
-            "relationships": [],
-        }
-        return normalize_schema_snapshot(
-            raw_snapshot, filter_sensitive=filter_sensitive
-        )
-    except Exception as exc:
-        raise IntrospectionError(
-            f"Failed to introspect Apache Hive database '{database}': {exc}"
-        ) from exc
+    return _introspect_hive_style(cursor, database, filter_sensitive, "Apache Hive")
 
 
 def introspect_kyuubi(
     cursor: Any, database: str = "default", filter_sensitive: bool = True
 ) -> dict[str, Any]:
     """Introspects Apache Kyuubi multi-tenant query gateway schema."""
-    if not _is_valid_identifier(database):
-        raise IntrospectionError(f"Invalid database identifier: {database}")
-
-    try:
-        cursor.execute(f"SHOW TABLES IN `{database}`;")
-        table_rows = cursor.fetchall()
-        table_names = [r[0] for r in table_rows if r and r[0]]
-
-        tables: dict[str, dict[str, Any]] = {}
-        batch_size = 100
-        for i in range(0, len(table_names), batch_size):
-            batch = table_names[i : i + batch_size]
-            success = False
-            batch_cols_map: dict[str, list[dict[str, Any]]] = {}
-            try:
-                if len(batch) > 1 and hasattr(cursor, "nextset"):
-                    query = "".join(f"DESCRIBE `{database}`.`{tbl}`;" for tbl in batch)
-                    cursor.execute(query)
-                    for tbl in batch:
-                        col_rows = cursor.fetchall()
-                        for r in col_rows:
-                            c_name = str(r[0]).strip()
-                            if not c_name or c_name.startswith("#"):
-                                continue
-                            if filter_sensitive and _is_sensitive_column(c_name):
-                                continue
-                            d_type = (
-                                str(r[1]).strip() if len(r) > 1 and r[1] else "string"
-                            )
-                            comment = str(r[2]).strip() if len(r) > 2 and r[2] else None
-                            batch_cols_map.setdefault(tbl, []).append(
-                                {
-                                    "name": c_name,
-                                    "data_type": d_type,
-                                    "is_nullable": True,
-                                    "is_primary": c_name == "id",
-                                    "comment": comment,
-                                }
-                            )
-                        if cursor.nextset() is None:
-                            break
-                    success = True
-                    for k, v in batch_cols_map.items():
-                        tables[k] = {
-                            "name": k,
-                            "columns": v,
-                            "has_user_id": any(c["name"] == "user_id" for c in v),
-                            "user_col": "user_id",
-                            "comment": None,
-                        }
-            except Exception:  # noqa: BLE001, S110
-                pass
-
-            if not success:
-                for tbl in batch:
-                    cursor.execute(f"DESCRIBE `{database}`.`{tbl}`;")
-                    col_rows = cursor.fetchall()
-                    cols: list[dict[str, Any]] = []
-                    has_user = False
-                    for r in col_rows:
-                        c_name = str(r[0]).strip()
-                        if not c_name or c_name.startswith("#"):
-                            continue
-                        if filter_sensitive and _is_sensitive_column(c_name):
-                            continue
-                        d_type = str(r[1]).strip() if len(r) > 1 and r[1] else "string"
-                        comment = str(r[2]).strip() if len(r) > 2 and r[2] else None
-                        if c_name == "user_id":
-                            has_user = True
-                        cols.append(
-                            {
-                                "name": c_name,
-                                "data_type": d_type,
-                                "is_nullable": True,
-                                "is_primary": c_name == "id",
-                                "comment": comment,
-                            }
-                        )
-                    tables[tbl] = {
-                        "name": tbl,
-                        "columns": cols,
-                        "has_user_id": has_user,
-                        "user_col": "user_id",
-                        "comment": None,
-                    }
-
-        raw_snapshot = {
-            "tables": tables,
-            "foreign_keys": [],
-            "relationships": [],
-        }
-        return normalize_schema_snapshot(
-            raw_snapshot, filter_sensitive=filter_sensitive
-        )
-    except Exception as exc:
-        raise IntrospectionError(
-            f"Failed to introspect Apache Kyuubi database '{database}': {exc}"
-        ) from exc
+    return _introspect_hive_style(cursor, database, filter_sensitive, "Apache Kyuubi")
 
 
 def _drill_qualified(schema_name: str, table: str) -> str:
@@ -4718,7 +4553,10 @@ def introspect_kusto(
             col_rows: list[Any] = []
             with contextlib.suppress(Exception):
                 if hasattr(cur, "execute"):
-                    cur.execute(f".show table {tbl} schema as json")
+                    safe_tbl = _safe_unquoted_token(
+                        tbl, r"[A-Za-z0-9_.-]+", "Kusto table"
+                    )
+                    cur.execute(f".show table {safe_tbl} schema as json")
                     col_rows = cur.fetchall() or []
             if col_rows:
                 first_cell = (
@@ -4972,7 +4810,7 @@ def introspect_timestream(
 
         table_names: list[str] = []
         if hasattr(cur, "execute"):
-            cur.execute(f'SHOW TABLES FROM "{database_name}"')
+            cur.execute(f"SHOW TABLES FROM {_quote_dquote(database_name)}")
             rows = cur.fetchall() or []
             table_names = [str(r[0]) for r in rows if r and r[0]]
         elif hasattr(cur, "list_tables"):
@@ -4989,7 +4827,9 @@ def introspect_timestream(
             col_rows: list[Any] = []
             with contextlib.suppress(Exception):
                 if hasattr(cur, "execute"):
-                    cur.execute(f'DESCRIBE "{database_name}"."{tbl}"')
+                    cur.execute(
+                        f"DESCRIBE {_quote_dquote(database_name)}.{_quote_dquote(tbl)}"
+                    )
                     col_rows = cur.fetchall() or []
             if col_rows:
                 for cr in col_rows:
@@ -5361,7 +5201,12 @@ def introspect_pulsar(
 
         names: list[str] = []
         if hasattr(cur, "execute"):
-            cur.execute(f"SHOW TABLES FROM {tenant_namespace};")
+            safe_ns = _safe_unquoted_token(
+                tenant_namespace,
+                r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?",
+                "Pulsar namespace",
+            )
+            cur.execute(f"SHOW TABLES FROM {safe_ns};")
             rows = cur.fetchall() or []
             names = [str(r[0]) for r in rows if r and r[0]]
 

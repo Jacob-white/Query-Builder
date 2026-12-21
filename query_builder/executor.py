@@ -19,6 +19,21 @@ from query_builder.middleware import LifecycleInterceptor, MiddlewarePipeline
 DEFAULT_TIMEOUT_MS = 5000
 
 
+def run_coroutine_safely(coro: Any) -> Any:
+    """Executes a coroutine safely whether or not an event loop is already running."""
+    import concurrent.futures
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
 def execute_cursor_query(
     cursor: Any,
     sql: str,
