@@ -10,6 +10,8 @@ templates, and telemetry.
 from __future__ import annotations
 
 import json
+import os
+import re
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,7 +34,7 @@ from query_builder.pool import (
     get_connection_pool_manager,
     mask_credentials,
 )
-from query_builder.security import SecurityError
+from query_builder.security import SecurityError, scrub_secrets
 from query_builder.server_security import (
     SecureRequestError,
     ServerSecurity,
@@ -40,6 +42,10 @@ from query_builder.server_security import (
 )
 from query_builder.telemetry import TelemetryCollector
 from query_builder.templates import TemplateError, TemplateStore
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised when Content-Length exceeds QueryBuilderHandler.max_body_bytes."""
 
 
 @dataclass(frozen=True)
@@ -277,6 +283,7 @@ def _get_docs(h: QueryBuilderHandler, req: Request) -> None:
     h.send_response(200)
     h.send_header("Content-Type", "text/html; charset=utf-8")
     h.send_header("Content-Length", str(len(html_bytes)))
+    h._send_security_headers(frame_deny=True)
     h._send_cors_headers()
     h.end_headers()
     h.wfile.write(html_bytes)
@@ -448,16 +455,57 @@ def _post_execute(h: QueryBuilderHandler, req: Request) -> None:
             )
             return
 
-    eid, token = h.connection_pool_manager.create_execution(execution_id)
+    try:
+        eid, token = h.connection_pool_manager.create_execution(
+            execution_id,
+            tenant_id=str(tenant_id) if tenant_id is not None else None,
+            reject_active=bool(execution_id),
+        )
+    except SecurityError as exc:
+        h.send_error_response(str(exc), code="FORBIDDEN", status=403)
+        return
 
     cache = get_global_cache()
     cache_key = None
     if use_cache:
+        import hashlib
+
+        from query_builder.config import get_security_config
+
+        sec = get_security_config()
         target = (
             spec if spec is not None else {"sql": sql, "params": body.get("params", [])}
         )
+        cfg_fp = (
+            connection_id
+            or hashlib.sha256(
+                repr(
+                    (
+                        connector_name,
+                        sorted((str(k), repr(v)) for k, v in config.items())
+                        if isinstance(config, dict)
+                        else repr(config),
+                    )
+                ).encode("utf-8")
+            ).hexdigest()
+        )
+        roles_raw = body.get("roles") or []
         cache_key = compute_cache_key(
-            target, dialect=connector_name, tenant_id=tenant_id
+            target,
+            dialect=connector_name,
+            tenant_id=tenant_id,
+            connection_key=cfg_fp,
+            user_id=body.get("user_id"),
+            masking_key={
+                "patterns": list(sec.privacy.sensitive_column_patterns),
+                "strategy": sec.privacy.masking_strategy,
+                "roles": sorted(str(r).lower() for r in roles_raw)
+                if isinstance(roles_raw, list)
+                else [],
+            },
+            limit=limit,
+            offset=offset,
+            max_rows_limit=sec.execution.max_rows_limit,
         )
         cached_res = cache.get(cache_key)
         if cached_res is not None and isinstance(cached_res, dict):
@@ -481,6 +529,7 @@ def _post_execute(h: QueryBuilderHandler, req: Request) -> None:
                 offset=offset,
                 execution_id=eid,
                 cancellation_token=token,
+                config={"roles": body.get("roles")} if body.get("roles") else None,
             )
             executed_sql = result_data.get("sql", "")
         else:
@@ -647,7 +696,10 @@ def _post_connections_cancel(h: QueryBuilderHandler, req: Request) -> None:
             "Missing required 'execution_id'.", code="BAD_REQUEST", status=400
         )
         return
-    cancelled = h.connection_pool_manager.cancel_execution(exec_id)
+    cancelled = h.connection_pool_manager.cancel_execution(
+        exec_id,
+        tenant_id=str(body["tenant_id"]) if body.get("tenant_id") is not None else None,
+    )
     h.send_json_response(
         {
             "cancelled": cancelled,
@@ -997,6 +1049,8 @@ def _post_templates(h: QueryBuilderHandler, req: Request) -> None:
     try:
         created = h.template_store.save(body)
         h.send_json_response(created.to_dict(), status=201)
+    except SecurityError as exc:
+        h.send_error_response(str(exc), code="FORBIDDEN", status=403)
     except (TemplateError, Exception) as exc:  # noqa: BLE001
         h.send_error_response(
             f"Template creation failed: {exc}",
@@ -1360,6 +1414,12 @@ class QueryBuilderHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         """Suppress default stderr HTTP request logging for test cleanliness."""
 
+    def _send_security_headers(self, *, frame_deny: bool = False) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if frame_deny:
+            self.send_header("X-Frame-Options", "DENY")
+
     def _send_cors_headers(self) -> None:
         secure = self.server_security
         if secure is not None:
@@ -1382,6 +1442,7 @@ class QueryBuilderHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
+        self._send_security_headers()
         self._send_cors_headers()
         self.end_headers()
         self.wfile.write(payload)
@@ -1389,8 +1450,9 @@ class QueryBuilderHandler(BaseHTTPRequestHandler):
     def send_error_response(
         self, message: str, code: str = "BAD_REQUEST", status: int = 400
     ) -> None:
+        safe_message = str(scrub_secrets(message))
         self.send_json_response(
-            {"error": {"code": code, "message": message}, "status": status},
+            {"error": {"code": code, "message": safe_message}, "status": status},
             status=status,
         )
 
@@ -1405,12 +1467,17 @@ class QueryBuilderHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
         if filename:
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename))
             self.send_header(
-                "Content-Disposition", f'attachment; filename="{filename}"'
+                "Content-Disposition",
+                f'attachment; filename="{safe_name or "download"}"',
             )
+        self._send_security_headers()
         self._send_cors_headers()
         self.end_headers()
         self.wfile.write(content)
+
+    max_body_bytes: int = 10 * 1024 * 1024
 
     def parse_json_body(self) -> dict[str, Any]:
         content_len_header = self.headers.get("Content-Length")
@@ -1422,9 +1489,9 @@ class QueryBuilderHandler(BaseHTTPRequestHandler):
             raise ValueError("Invalid Content-Length header.") from exc
         if length <= 0:
             return {}
-        if length > MAX_REQUEST_BODY_BYTES:
-            raise ValueError(
-                f"Request body exceeds maximum allowed size ({MAX_REQUEST_BODY_BYTES} bytes)."
+        if length > self.max_body_bytes:
+            raise _PayloadTooLargeError(
+                f"Request body ({length} bytes) exceeds maximum allowed limit ({self.max_body_bytes} bytes)."
             )
         raw = self.rfile.read(length).decode("utf-8")
         return json.loads(raw)
@@ -1442,6 +1509,13 @@ class QueryBuilderHandler(BaseHTTPRequestHandler):
         if method == "POST":
             try:
                 body = self.parse_json_body()
+            except _PayloadTooLargeError as exc:
+                self.send_error_response(
+                    str(exc),
+                    code="PAYLOAD_TOO_LARGE",
+                    status=413,
+                )
+                return
             except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
                 self.send_error_response(
                     f"Invalid JSON request body: {exc}",

@@ -536,7 +536,15 @@ def _analyze_one(sql: str, dialect: str | None) -> tuple[dict[str, object], str 
     except Exception as exc:  # noqa: BLE001
         return {}, f"{type(exc).__name__}"
 
-    roots = [s for s in statements if s is not None]
+    roots = [
+        s
+        for s in statements
+        if s is not None
+        and not (
+            isinstance(s, exp.Semicolon)
+            and not any(str(c).lstrip().startswith("!") for c in (s.comments or ()))
+        )
+    ]
     types: list[str] = []
     unknown_roots: list[str] = []
     bad: list[str] = []

@@ -72,6 +72,7 @@ def ask_ai(
     options: dict[str, Any] | None = None,
     max_retries: int = 1,
     semantic_model: Any = None,
+    strict: bool = False,
 ) -> AiQueryResult:
     """
     Translates a plain-English request into verified SQL and QuerySpec AST using any supplied AI.
@@ -154,6 +155,12 @@ def ask_ai(
                         original_prompt=prompt,
                     )
                     continue
+                elif strict:
+                    from query_builder.security import SecurityError
+
+                    raise SecurityError(
+                        f"Generated query failed AST safety validation: {'; '.join(violations)}"
+                    )
                 else:
                     healing_notes.append(
                         f"Security sanitizer alert: {'; '.join(violations)}"

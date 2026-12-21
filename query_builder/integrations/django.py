@@ -974,6 +974,7 @@ def create_django_urls(
                 schema=schema_data,
                 dialect=dialect_str,
                 options=body.get("options"),
+                strict=True,
             )
             raw_spec = dict(ai_res.spec)
             if policy is not None or tenant_ctx is not None:
@@ -991,6 +992,15 @@ def create_django_urls(
                 capabilities=effective_capabilities,
             )
             final_sql, final_params = compiler.compile()[0:2]
+            val_res = validate_sql_ast(final_sql, dialect=dialect_str)
+            if not val_res.get("valid") or not val_res.get("is_read_only"):
+                violations = val_res.get(
+                    "violations", ["Query failed AST safety validation."]
+                )
+                return JsonResponse(
+                    {"error": f"Security violation: {'; '.join(violations)}"},
+                    status=403,
+                )
             return JsonResponse(
                 {
                     "spec": raw_spec,
@@ -1253,7 +1263,12 @@ def _make_exportview(
                 }
             elif request.data.get("spec") is not None:
                 active_spec = request.data["spec"]
-                _require_spec_capabilities(active_spec, effective_capabilities)
+                try:
+                    _require_spec_capabilities(active_spec, effective_capabilities)
+                except DisabledFeatureError as exc:
+                    raise PermissionDenied(
+                        disabled_feature_message(exc, effective_capabilities)
+                    ) from exc
                 if policy is not None or tenant_ctx is not None:
                     active_spec = apply_security_policy(
                         active_spec,
@@ -1339,7 +1354,12 @@ def _make_exportstreamview(
                 }
             elif request.data.get("spec") is not None:
                 active_spec = request.data["spec"]
-                _require_spec_capabilities(active_spec, effective_capabilities)
+                try:
+                    _require_spec_capabilities(active_spec, effective_capabilities)
+                except DisabledFeatureError as exc:
+                    raise PermissionDenied(
+                        disabled_feature_message(exc, effective_capabilities)
+                    ) from exc
                 if policy is not None or tenant_ctx is not None:
                     active_spec = apply_security_policy(
                         active_spec,
@@ -1542,15 +1562,16 @@ def _make_nlqview(
             )
             from query_builder.ai.client import ask_ai
 
-            ai_res = ask_ai(
-                prompt=prompt,
-                ai=ai_provider,
-                schema=schema_data,
-                dialect=dialect_str,
-                options=request.data.get("options"),
-            )
-            raw_spec = dict(ai_res.spec)
             try:
+                ai_res = ask_ai(
+                    prompt=prompt,
+                    ai=ai_provider,
+                    schema=schema_data,
+                    dialect=dialect_str,
+                    options=request.data.get("options"),
+                    strict=True,
+                )
+                raw_spec = dict(ai_res.spec)
                 if policy is not None or tenant_ctx is not None:
                     raw_spec = apply_security_policy(
                         raw_spec,
@@ -1572,6 +1593,12 @@ def _make_nlqview(
                 ) from exc
             except SecurityError as exc:
                 raise PermissionDenied(str(exc)) from exc
+            val_res = validate_sql_ast(final_sql, dialect=dialect_str)
+            if not val_res.get("valid") or not val_res.get("is_read_only"):
+                violations = val_res.get(
+                    "violations", ["Query failed AST safety validation."]
+                )
+                raise PermissionDenied(f"Security violation: {'; '.join(violations)}")
             return drf_response(
                 {
                     "spec": raw_spec,
@@ -2081,6 +2108,7 @@ class _NinjaHandlers:
                 schema=schema_data,
                 dialect=dialect_str,
                 options=payload.get("options"),
+                strict=True,
             )
             raw_spec = dict(ai_res.spec)
             if self.policy is not None or tenant_ctx is not None:
@@ -2097,6 +2125,14 @@ class _NinjaHandlers:
                 capabilities=self.effective_capabilities,
             )
             final_sql, final_params = compiler.compile()[0:2]
+            val_res = validate_sql_ast(final_sql, dialect=dialect_str)
+            if not val_res.get("valid") or not val_res.get("is_read_only"):
+                violations = val_res.get(
+                    "violations", ["Query failed AST safety validation."]
+                )
+                raise self.HttpError(
+                    403, f"Security violation: {'; '.join(violations)}"
+                )
             return {
                 "spec": raw_spec,
                 "sql": final_sql,

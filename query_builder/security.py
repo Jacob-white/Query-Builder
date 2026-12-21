@@ -1093,6 +1093,17 @@ def scrub_secrets(value: Any, patterns: list[str] | None = None) -> Any:
     return _scrub(value)
 
 
+def clamp_row_limit(value: Any, *, default: int = 50, maximum: int = 1000) -> int:
+    """Clamp caller-supplied row limits to ``[1, maximum]`` so negative or huge values cannot bypass caps."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(parsed, maximum))
+
+
 # ---------------------------------------------------------------------------
 # AST Complexity & Execution Sandboxing
 # ---------------------------------------------------------------------------

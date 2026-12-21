@@ -378,6 +378,32 @@ class DorisDialect(BaseDialect):
         return ("", [])
 
 
+def _quote_backtick_identifier(ident: str) -> str:
+    _validate_identifier(ident)
+    return ".".join(f"`{part}`" for part in ident.split("."))
+
+
+def _quote_backtick_alias(alias_name: str) -> str:
+    _validate_alias(alias_name)
+    cleaned = alias_name.replace("`", "``")
+    return f"`{cleaned}`"
+
+
+def _backtick_inspect_tables_query(
+    dialect: BaseDialect, schema_name: str
+) -> tuple[str, list[Any]]:
+    return (f"SHOW TABLES IN {dialect.quote_identifier(schema_name)};", [])
+
+
+def _backtick_inspect_columns_query(
+    dialect: BaseDialect, schema_name: str, table_name: str | None
+) -> tuple[str, list[Any]]:
+    quoted_schema = dialect.quote_identifier(schema_name)
+    if table_name:
+        return (f"DESCRIBE {quoted_schema}.{dialect.quote_identifier(table_name)};", [])
+    return (f"SHOW TABLES IN {quoted_schema};", [])
+
+
 class ImpalaDialect(BaseDialect):
     """Apache Impala low-latency MPP Hadoop/object-store SQL dialect."""
 
@@ -386,26 +412,20 @@ class ImpalaDialect(BaseDialect):
     introspects_keys: bool = False
 
     def quote_identifier(self, ident: str) -> str:
-        _validate_identifier(ident)
-        parts = ident.split(".")
-        return ".".join(f"`{part}`" for part in parts)
+        return _quote_backtick_identifier(ident)
 
     def quote_alias(self, alias_name: str) -> str:
-        _validate_alias(alias_name)
-        cleaned = alias_name.replace("`", "``")
-        return f"`{cleaned}`"
+        return _quote_backtick_alias(alias_name)
 
     def inspect_tables_query(
         self, schema_name: str = "default"
     ) -> tuple[str, list[Any]]:
-        return (f"SHOW TABLES IN `{schema_name}`;", [])
+        return _backtick_inspect_tables_query(self, schema_name)
 
     def inspect_columns_query(
         self, schema_name: str = "default", table_name: str | None = None
     ) -> tuple[str, list[Any]]:
-        if table_name:
-            return (f"DESCRIBE `{schema_name}`.`{table_name}`;", [])
-        return (f"SHOW TABLES IN `{schema_name}`;", [])
+        return _backtick_inspect_columns_query(self, schema_name, table_name)
 
 
 class HiveDialect(BaseDialect):
@@ -417,26 +437,20 @@ class HiveDialect(BaseDialect):
     introspects_keys: bool = False
 
     def quote_identifier(self, ident: str) -> str:
-        _validate_identifier(ident)
-        parts = ident.split(".")
-        return ".".join(f"`{part}`" for part in parts)
+        return _quote_backtick_identifier(ident)
 
     def quote_alias(self, alias_name: str) -> str:
-        _validate_alias(alias_name)
-        cleaned = alias_name.replace("`", "``")
-        return f"`{cleaned}`"
+        return _quote_backtick_alias(alias_name)
 
     def inspect_tables_query(
         self, schema_name: str = "default"
     ) -> tuple[str, list[Any]]:
-        return (f"SHOW TABLES IN `{schema_name}`;", [])
+        return _backtick_inspect_tables_query(self, schema_name)
 
     def inspect_columns_query(
         self, schema_name: str = "default", table_name: str | None = None
     ) -> tuple[str, list[Any]]:
-        if table_name:
-            return (f"DESCRIBE `{schema_name}`.`{table_name}`;", [])
-        return (f"SHOW TABLES IN `{schema_name}`;", [])
+        return _backtick_inspect_columns_query(self, schema_name, table_name)
 
 
 class KyuubiDialect(BaseDialect):
@@ -447,26 +461,20 @@ class KyuubiDialect(BaseDialect):
     introspects_keys: bool = False
 
     def quote_identifier(self, ident: str) -> str:
-        _validate_identifier(ident)
-        parts = ident.split(".")
-        return ".".join(f"`{part}`" for part in parts)
+        return _quote_backtick_identifier(ident)
 
     def quote_alias(self, alias_name: str) -> str:
-        _validate_alias(alias_name)
-        cleaned = alias_name.replace("`", "``")
-        return f"`{cleaned}`"
+        return _quote_backtick_alias(alias_name)
 
     def inspect_tables_query(
         self, schema_name: str = "default"
     ) -> tuple[str, list[Any]]:
-        return (f"SHOW TABLES IN `{schema_name}`;", [])
+        return _backtick_inspect_tables_query(self, schema_name)
 
     def inspect_columns_query(
         self, schema_name: str = "default", table_name: str | None = None
     ) -> tuple[str, list[Any]]:
-        if table_name:
-            return (f"DESCRIBE `{schema_name}`.`{table_name}`;", [])
-        return (f"SHOW TABLES IN `{schema_name}`;", [])
+        return _backtick_inspect_columns_query(self, schema_name, table_name)
 
 
 class DrillDialect(BaseDialect):

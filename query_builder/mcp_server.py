@@ -19,11 +19,16 @@ from query_builder.advisor import analyze_query_performance, recommend_indexes
 from query_builder.ast_validator import validate_sql_ast
 from query_builder.compiler import QueryCompiler
 from query_builder.exceptions import QueryBuilderError, SecurityError
+from query_builder.executor import run_coroutine_safely as _run_coroutine_safely
 from query_builder.explain import estimate_plan_from_spec
 from query_builder.join_solver import find_join_path
 from query_builder.models import QuerySpec
 from query_builder.policy import SecurityPolicy, TenantContext, apply_security_policy
-from query_builder.security import calculate_ast_complexity, scrub_secrets
+from query_builder.security import (
+    calculate_ast_complexity,
+    clamp_row_limit,
+    scrub_secrets,
+)
 
 if TYPE_CHECKING:
     from query_builder.connectors.async_base import AsyncBaseConnector
@@ -31,23 +36,6 @@ if TYPE_CHECKING:
     from query_builder.semantic import SemanticRegistry
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-
-
-def _run_coroutine_safely(coro: Any) -> Any:
-    """Executes a coroutine safely whether or not an event loop is already running."""
-    import asyncio
-    import concurrent.futures
-
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-
-    if loop and loop.is_running():
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
-    return asyncio.run(coro)
-
 
 SERVER_CAPABILITIES = {
     "tools": {
@@ -282,6 +270,53 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _table_matches_rule(table_name: str, rules: set[str]) -> bool:
+    """Match exact name (case-insensitive) or unqualified base name for unqualified rules."""
+    t_lower = table_name.lower()
+    t_short = t_lower.split(".")[-1]
+    for rule in rules:
+        r_lower = rule.lower()
+        if "." in r_lower:
+            if t_lower == r_lower:
+                return True
+        elif t_lower == r_lower or t_short == r_lower:
+            return True
+    return False
+
+
+def _snapshot_to_filtered_dict(
+    snapshot: Any, security_policy: SecurityPolicy | None
+) -> dict[str, Any]:
+    """Convert connector schema snapshot into a dict filtered by ``security_policy``."""
+    if is_dataclass(snapshot) and not isinstance(snapshot, type):
+        snap_dict = asdict(snapshot)
+    elif hasattr(snapshot, "to_dict"):
+        snap_dict = snapshot.to_dict()
+    elif isinstance(snapshot, dict):
+        snap_dict = snapshot
+    else:
+        snap_dict = {"tables": {}}
+
+    if (
+        security_policy
+        and "tables" in snap_dict
+        and isinstance(snap_dict["tables"], dict)
+    ):
+        allowed = (
+            set(security_policy.allowed_tables)
+            if security_policy.allowed_tables is not None
+            else None
+        )
+        restricted = set(security_policy.restricted_tables or [])
+        snap_dict["tables"] = {
+            t: m
+            for t, m in snap_dict["tables"].items()
+            if (allowed is None or _table_matches_rule(t, allowed))
+            and not _table_matches_rule(t, restricted)
+        }
+    return snap_dict
+
+
 class McpServer:
     """Standard Model Context Protocol JSON-RPC server running over stdio."""
 
@@ -360,31 +395,7 @@ class McpServer:
             else:
                 snapshot = connector.introspect_schema(filter_sensitive=True)
 
-            if hasattr(snapshot, "to_dict"):
-                snap_dict = snapshot.to_dict()
-            elif is_dataclass(snapshot) and not isinstance(snapshot, type):
-                snap_dict = asdict(snapshot)
-            elif isinstance(snapshot, dict):
-                snap_dict = snapshot
-            else:
-                snap_dict = {"tables": {}}
-
-            if (
-                self.security_policy
-                and "tables" in snap_dict
-                and isinstance(snap_dict["tables"], dict)
-            ):
-                allowed = (
-                    set(self.security_policy.allowed_tables)
-                    if self.security_policy.allowed_tables is not None
-                    else None
-                )
-                restricted = set(self.security_policy.restricted_tables or [])
-                snap_dict["tables"] = {
-                    t: m
-                    for t, m in snap_dict["tables"].items()
-                    if (allowed is None or t in allowed) and t not in restricted
-                }
+            snap_dict = _snapshot_to_filtered_dict(snapshot, self.security_policy)
             return json.dumps(snap_dict, indent=2)
 
         if uri == "query-builder://schema/queryspec":
@@ -474,7 +485,7 @@ class McpServer:
                     "id": req_id,
                     "error": {
                         "code": -32602,
-                        "message": f"Invalid params: {e!s}",
+                        "message": scrub_secrets(f"Invalid params: {e!s}"),
                     },
                 }
 
@@ -501,7 +512,9 @@ class McpServer:
                         "content": [
                             {
                                 "type": "text",
-                                "text": f"Error: {type(e).__name__}: {e!s}",
+                                "text": scrub_secrets(
+                                    f"Error: {type(e).__name__}: {e!s}"
+                                ),
                             }
                         ],
                         "isError": True,
@@ -523,6 +536,7 @@ class McpServer:
 
         if name in (
             "query_builder_compile",
+            "query_builder_validate",
             "query_builder_execute",
             "query_builder_explain_and_advise",
         ):
@@ -566,7 +580,12 @@ class McpServer:
             compiler = QueryCompiler(spec, dialect=dialect)
             sql, _, _, _ = compiler.compile()
 
-        res = validate_sql_ast(sql)
+        restricted = (
+            set(self.security_policy.restricted_tables or [])
+            if self.security_policy
+            else None
+        )
+        res = validate_sql_ast(sql, restricted_tables=restricted or None)
         if isinstance(res, dict):
             return res
         return {
@@ -620,32 +639,7 @@ class McpServer:
         else:
             snapshot = connector.introspect_schema(filter_sensitive=filter_sensitive)
 
-        if hasattr(snapshot, "to_dict"):
-            snap_dict = snapshot.to_dict()
-        elif is_dataclass(snapshot) and not isinstance(snapshot, type):
-            snap_dict = asdict(snapshot)
-        elif isinstance(snapshot, dict):
-            snap_dict = snapshot
-        else:
-            snap_dict = {"tables": {}}
-
-        if (
-            self.security_policy
-            and "tables" in snap_dict
-            and isinstance(snap_dict["tables"], dict)
-        ):
-            allowed = (
-                set(self.security_policy.allowed_tables)
-                if self.security_policy.allowed_tables is not None
-                else None
-            )
-            restricted = set(self.security_policy.restricted_tables or [])
-            snap_dict["tables"] = {
-                t: m
-                for t, m in snap_dict["tables"].items()
-                if (allowed is None or t in allowed) and t not in restricted
-            }
-        return snap_dict
+        return _snapshot_to_filtered_dict(snapshot, self.security_policy)
 
     def _handle_query_builder_execute(self, args: dict[str, Any]) -> Any:
         spec = args.get("spec")
@@ -653,7 +647,7 @@ class McpServer:
         params = args.get("params") or []
         connector_name = args.get("connector", "sqlite")
         config = args.get("config") or {}
-        max_rows = args.get("max_rows", 50)
+        max_rows = clamp_row_limit(args.get("max_rows"), default=50, maximum=1000)
 
         if isinstance(config, str):
             config = json.loads(config)
@@ -681,9 +675,10 @@ class McpServer:
                 raise QueryBuilderError(
                     f"QuerySpec AST complexity score ({score}) exceeds maximum safe threshold (100)."
                 )
-            if not spec.get("limit") or spec["limit"] > max_rows:
-                spec = dict(spec)
-                spec["limit"] = max_rows
+            spec = dict(spec)
+            spec["limit"] = clamp_row_limit(
+                spec.get("limit"), default=max_rows, maximum=max_rows
+            )
 
         from query_builder.connectors import AsyncBaseConnector
 
@@ -799,7 +794,10 @@ class McpServer:
                 err_resp = {
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": {"code": -32700, "message": f"Parse error: {e!s}"},
+                    "error": {
+                        "code": -32700,
+                        "message": scrub_secrets(f"Parse error: {e!s}"),
+                    },
                 }
                 self.stdout.write(json.dumps(err_resp) + "\n")
                 self.stdout.flush()

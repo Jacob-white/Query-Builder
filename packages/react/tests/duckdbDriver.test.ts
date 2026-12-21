@@ -240,6 +240,22 @@ describe("InMemoryOlapEngine & DuckDB Driver", () => {
       expect(res.rows[0].id).toBe(3); // 90000
       expect(res.rows[1].id).toBe(2); // 60000
     });
+
+    it("handles LIKE and ILIKE values containing regex metacharacters without crashing", async () => {
+      await engine.ingestCsv(
+        "tags",
+        "id,label\n1,[alpha]\n2,a+b(1)\n3,plain\n",
+      );
+      const exactBracket = await engine.query(
+        "SELECT id FROM tags WHERE label LIKE '[alpha]';",
+      );
+      expect(exactBracket.rows.map((r) => r.id)).toEqual([1]);
+
+      const wildParen = await engine.query(
+        "SELECT id FROM tags WHERE label ILIKE 'A+B(%';",
+      );
+      expect(wildParen.rows.map((r) => r.id)).toEqual([2]);
+    });
   });
 
   describe("Catalog Management & Schema Snapshot", () => {

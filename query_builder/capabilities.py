@@ -83,6 +83,22 @@ class EngineCapabilities:
         if not self.is_enabled(feature_name):
             raise DisabledFeatureError(feature_name)
 
+    def require_spec_features(self, spec: dict[str, Any]) -> None:
+        """Enforces capability checks for structural features present in a query spec."""
+        if spec.get("ctes"):
+            self.require_feature("ctes")
+        if spec.get("window_functions"):
+            self.require_feature("window_functions")
+        if (
+            spec.get("rollup")
+            or spec.get("cube")
+            or spec.get("grouping_sets")
+            or spec.get("pivot")
+        ):
+            self.require_feature("analytical_grouping")
+        if spec.get("vector_search") or spec.get("hybrid_search"):
+            self.require_feature("vector_search")
+
     def to_dict(self) -> dict[str, str]:
         """Serializes capabilities to a dictionary of string values."""
         res: dict[str, str] = {

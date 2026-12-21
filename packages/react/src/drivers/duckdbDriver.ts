@@ -191,12 +191,10 @@ export function evaluateCondition(
       return cell === null || cell === undefined || cell === "";
     case "IS NOT NULL":
       return cell !== null && cell !== undefined && cell !== "";
-    case "LIKE": {
-      const pattern = String(val).replace(/%/g, ".*").replace(/_/g, ".");
-      return new RegExp(`^${pattern}$`, "i").test(String(cell ?? ""));
-    }
+    case "LIKE":
     case "ILIKE": {
-      const pattern = String(val).replace(/%/g, ".*").replace(/_/g, ".");
+      const escaped = String(val).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const pattern = escaped.replace(/%/g, ".*").replace(/_/g, ".");
       return new RegExp(`^${pattern}$`, "i").test(String(cell ?? ""));
     }
     case "IN": {

@@ -18,7 +18,10 @@ from query_builder.connectors.base import (
     DriverNotInstalledError,
     IntrospectionError,
 )
-from query_builder.connectors.introspection import introspect_timestream
+from query_builder.connectors.introspection import (
+    _quote_dquote,
+    introspect_timestream,
+)
 from query_builder.connectors.registry import register_connector
 
 
@@ -152,7 +155,7 @@ class TimestreamConnector(BaseConnector):
     def test_connection(self) -> dict[str, Any]:
         start = time.perf_counter()
         with self.get_cursor() as cur:
-            cur.execute(f'SHOW TABLES FROM "{self.database_name}"')
+            cur.execute(f"SHOW TABLES FROM {_quote_dquote(self.database_name)}")
             cur.fetchone()
         latency_ms = (time.perf_counter() - start) * 1000.0
         return {
